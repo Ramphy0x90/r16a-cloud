@@ -26,6 +26,9 @@ spec:
           env:
             - name: UPLOAD_PATH
               value: /app/uploads
+            # Production never alters the schema; Hibernate only checks it matches the entities.
+            - name: SPRING_JPA_HIBERNATE_DDL_AUTO
+              value: "validate"
             - name: DB_URL
               valueFrom:
                 secretKeyRef:

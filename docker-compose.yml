@@ -4,7 +4,7 @@ services:
     ports:
       - "8080:8080"
     environment:
-      DB_URL: jdbc:mysql://mysql:3306/r16a_cloud
+      DB_URL: jdbc:postgresql://postgres:5432/r16a_cloud
       DB_USERNAME: r16a
       DB_PASSWORD: r16a_password
       REDIS_HOST: redis
@@ -12,24 +12,23 @@ services:
     volumes:
       - uploads:/app/uploads
     depends_on:
-      mysql:
+      postgres:
         condition: service_healthy
       redis:
         condition: service_started
 
-  mysql:
-    image: mysql:8.0
+  postgres:
+    image: postgres:15
     ports:
-      - "3306:3306"
+      - "127.0.0.1:5432:5432"
     environment:
-      MYSQL_ROOT_PASSWORD: rootpassword
-      MYSQL_DATABASE: r16a_cloud
-      MYSQL_USER: r16a
-      MYSQL_PASSWORD: r16a_password
+      POSTGRES_DB: r16a_cloud
+      POSTGRES_USER: r16a
+      POSTGRES_PASSWORD: r16a_password
     volumes:
-      - mysql_data:/var/lib/mysql
+      - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      test: ["CMD-SHELL", "pg_isready -U r16a -d r16a_cloud"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -37,8 +36,8 @@ services:
   redis:
     image: redis:7
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
 
 volumes:
-  mysql_data:
+  postgres_data:
   uploads:
