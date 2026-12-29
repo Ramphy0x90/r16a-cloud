@@ -1,5 +1,6 @@
 package com.r16a.r16a_cloud.file;
 
+import com.r16a.r16a_cloud.config.CacheConfig;
 import com.r16a.r16a_cloud.exception.InvalidStorageRequestException;
 import com.r16a.r16a_cloud.exception.ResourceAlreadyExistsException;
 import com.r16a.r16a_cloud.exception.StorageException;
@@ -15,13 +16,18 @@ import com.r16a.r16a_cloud.file.support.FileEventRecorder;
 import com.r16a.r16a_cloud.file.support.FileLocationPolicy;
 import com.r16a.r16a_cloud.file.support.FileZipService;
 import com.r16a.r16a_cloud.file.support.MediaDateExtractor;
+import com.r16a.r16a_cloud.file.support.TemporaryFile;
+import com.r16a.r16a_cloud.file.support.TemporaryFiles;
 import com.r16a.r16a_cloud.file.support.ThumbnailService;
+import com.r16a.r16a_cloud.file.support.ThumbnailService.ThumbnailSize;
+import com.r16a.r16a_cloud.file.support.ThumbnailStore;
 import com.r16a.r16a_cloud.photo.PhotoService;
 import com.r16a.r16a_cloud.storage.FileStorage;
 import com.r16a.r16a_cloud.storage.LocalFileStorage;
 import com.r16a.r16a_cloud.storage.StorageKeys;
 import com.r16a.r16a_cloud.storage.StorageProperties;
 import com.r16a.r16a_cloud.storage.StorageType;
+import com.r16a.r16a_cloud.storage.ThumbnailFormat;
 import com.r16a.r16a_cloud.user.User;
 import com.r16a.r16a_cloud.user.UserRepository;
 import com.r16a.r16a_cloud.user.UserService;
@@ -34,6 +40,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
 import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
+import org.springframework.cache.concurrent.ConcurrentMapCacheManager;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -59,6 +68,7 @@ import org.springframework.web.servlet.handler.WebRequestHandlerInterceptorAdapt
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -68,9 +78,12 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Stream;
+import java.util.zip.ZipInputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -91,7 +104,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @DataJpaTest(properties = {"spring.flyway.enabled=false", "spring.jpa.hibernate.ddl-auto=create-drop"})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @Import({FileService.class, FileAccessPolicy.class, FileLocationPolicy.class, FileEventRecorder.class,
-        FileCreationService.class, ChunkedUploadService.class, UserService.class,
+        FileCreationService.class, ChunkedUploadService.class, UserService.class, FileZipService.class,
+        TemporaryFiles.class, ThumbnailStore.class,
         FileServiceStorageTests.StorageTestConfiguration.class})
 class FileServiceStorageTests {
 
@@ -118,14 +132,16 @@ class FileServiceStorageTests {
     @Autowired
     private FileAccessPolicy fileAccessPolicy;
     @Autowired
+    private TemporaryFiles temporaryFiles;
+    @Autowired
+    private CacheManager cacheManager;
+    @Autowired
     private TransactionTemplate transaction;
 
     @MockitoBean
     private DownloadTokenService downloadTokenService;
     @MockitoBean
     private ThumbnailService thumbnailService;
-    @MockitoBean
-    private FileZipService fileZipService;
     @MockitoBean
     private MediaDateExtractor mediaDateExtractor;
     @MockitoBean
@@ -273,6 +289,63 @@ class FileServiceStorageTests {
     }
 
     @Test
+    void deletingAFolderRemovesTheThumbnailsBelowIt() {
+        FileResponse folder = create("folder", null, true);
+        FileResponse child = upload("child.jpg", folder.id());
+        FileResponse sibling = upload("sibling.jpg", null);
+        Cache cache = cacheManager.getCache(CacheConfig.THUMBNAILS);
+        for (ThumbnailSize size : ThumbnailSize.values()) {
+            for (UUID id : List.of(child.id(), sibling.id())) {
+                cache.put(ThumbnailStore.cacheKey(id, size), "cached");
+                for (ThumbnailFormat format : ThumbnailFormat.values()) {
+                    storage.put(StorageKeys.thumbnail(id, size, format), InputStream.nullInputStream(), 0, "image/png");
+                }
+            }
+        }
+
+        service.deleteFile(folder.id(), owner.getId());
+
+        for (ThumbnailSize size : ThumbnailSize.values()) {
+            assertNull(cache.get(ThumbnailStore.cacheKey(child.id(), size)));
+            assertNotNull(cache.get(ThumbnailStore.cacheKey(sibling.id(), size)));
+            for (ThumbnailFormat format : ThumbnailFormat.values()) {
+                assertTrue(storage.stat(StorageKeys.thumbnail(child.id(), size, format)).isEmpty());
+                assertTrue(storage.stat(StorageKeys.thumbnail(sibling.id(), size, format)).isPresent());
+            }
+        }
+    }
+
+    @Test
+    void folderIsDownloadedAsAZip() throws Exception {
+        FileResponse folder = create("folder", null, true);
+        FileResponse subfolder = create("subfolder", folder.id(), true);
+        upload("notes.txt", subfolder.id());
+
+        byte[] zip = download(folder.id(), null)
+                .andExpect(status().isOk())
+                .andExpect(header().string(HttpHeaders.CONTENT_TYPE, "application/zip"))
+                .andExpect(header().string(HttpHeaders.ACCEPT_RANGES, "none"))
+                .andReturn().getResponse().getContentAsByteArray();
+
+        try (ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(zip))) {
+            assertEquals("folder/subfolder/", in.getNextEntry().getName());
+            assertEquals("folder/subfolder/notes.txt", in.getNextEntry().getName());
+            assertEquals(CONTENT, new String(in.readAllBytes(), StandardCharsets.UTF_8));
+            assertNull(in.getNextEntry());
+        }
+    }
+
+    @Test
+    void fileLoadedOutsideARequestCanBeCopiedToATempFile() throws IOException {
+        // The metadata backfill runs without a session, where the owner is not loaded.
+        File file = fileRepository.findById(upload("notes.txt", null).id()).orElseThrow();
+
+        try (TemporaryFile temporary = temporaryFiles.download(file)) {
+            assertEquals(CONTENT, Files.readString(temporary.path()));
+        }
+    }
+
+    @Test
     void rolledBackDeleteKeepsTheObject() throws Exception {
         FileResponse file = upload("notes.txt", null);
 
@@ -385,6 +458,11 @@ class FileServiceStorageTests {
         @Bean
         FileStorage fileStorage() {
             return new LocalFileStorage(storageRoot);
+        }
+
+        @Bean
+        CacheManager cacheManager() {
+            return new ConcurrentMapCacheManager(CacheConfig.THUMBNAILS);
         }
 
         @Bean

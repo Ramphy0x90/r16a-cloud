@@ -1,15 +1,20 @@
 package com.r16a.r16a_cloud.file.support;
 
+import com.r16a.r16a_cloud.config.CacheConfig;
+import com.r16a.r16a_cloud.exception.InvalidStorageRequestException;
 import com.r16a.r16a_cloud.exception.ResourceNotFoundException;
 import com.r16a.r16a_cloud.exception.StorageException;
 import com.r16a.r16a_cloud.file.File;
 import com.r16a.r16a_cloud.file.FileRepository;
-import jakarta.annotation.PostConstruct;
-import lombok.RequiredArgsConstructor;
+import com.r16a.r16a_cloud.storage.FileStorage;
+import com.r16a.r16a_cloud.storage.StorageKeys;
+import com.r16a.r16a_cloud.storage.ThumbnailFormat;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cache.annotation.Cacheable;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
 
 import javax.imageio.ImageIO;
 import java.awt.*;
@@ -17,138 +22,129 @@ import java.awt.image.BufferedImage;
 import java.io.*;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.UUID;
-import java.util.stream.Stream;
+import java.util.concurrent.Semaphore;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class ThumbnailService {
+
+    private static final String VIDEO_FRAME_TYPE = "image/png";
+    private static final String CONVERTED_HEIC_TYPE = "image/jpeg";
 
     private final FileRepository fileRepository;
     private final VideoFrameExtractor videoFrameExtractor;
     private final HeicConverter heicConverter;
+    private final FileStorage fileStorage;
+    private final TemporaryFiles temporaryFiles;
+    private final ThumbnailStore thumbnailStore;
+    /** Sources that need a local copy can be huge, so only a few are downloaded at the same time. */
+    private final Semaphore downloadPermits;
 
-    @Value("${app.upload.path}")
-    private String uploadRootPath;
-
-    @PostConstruct
-    void initThumbnailsDir() {
-        try {
-            Files.createDirectories(thumbnailsDir());
-        } catch (IOException ex) {
-            throw new StorageException(
-                    "Failed to initialize thumbnails directory: " + ex.getMessage(), ex
-            );
+    public ThumbnailService(
+            FileRepository fileRepository,
+            VideoFrameExtractor videoFrameExtractor,
+            HeicConverter heicConverter,
+            FileStorage fileStorage,
+            TemporaryFiles temporaryFiles,
+            ThumbnailStore thumbnailStore,
+            @Value("${app.thumbnail.max-concurrent-downloads}") int maxConcurrentDownloads
+    ) {
+        if (maxConcurrentDownloads < 1) {
+            throw new IllegalArgumentException("app.thumbnail.max-concurrent-downloads must be at least 1");
         }
+        this.fileRepository = fileRepository;
+        this.videoFrameExtractor = videoFrameExtractor;
+        this.heicConverter = heicConverter;
+        this.fileStorage = fileStorage;
+        this.temporaryFiles = temporaryFiles;
+        this.thumbnailStore = thumbnailStore;
+        this.downloadPermits = new Semaphore(maxConcurrentDownloads);
     }
 
-    @Cacheable(value = "thumbnails", key = "#id + ':' + #size.queryValue()")
+    @Cacheable(value = CacheConfig.THUMBNAILS,
+            key = "T(com.r16a.r16a_cloud.file.support.ThumbnailStore).cacheKey(#id, #size)")
     public ThumbnailPayload downloadThumbnail(UUID id, ThumbnailSize size) {
         File file = fileRepository.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException("File", "id", id));
 
         if (file.isDirectory()) {
-            throw new StorageException("Cannot generate thumbnail for a directory.");
+            throw new InvalidStorageRequestException("Cannot generate thumbnail for a directory.");
         }
 
-        Path path = Path.of(file.getFsPath());
-        if (!Files.exists(path) || Files.isDirectory(path)) {
-            throw new StorageException("File content is unavailable: " + file.getName());
-        }
-
-        String contentType;
-        try {
-            contentType = Files.probeContentType(path);
-        } catch (IOException ex) {
-            throw new StorageException("Failed to read file metadata: " + file.getName(), ex);
-        }
-
-        if (contentType == null || contentType.isBlank() || "application/octet-stream".equals(contentType))
-            contentType = guessContentTypeFromName(file.getName());
-        boolean isVideo = contentType.startsWith("video/");
-        if (!contentType.startsWith("image/") && !isVideo) {
+        String contentType = mediaTypeOf(file.getName());
+        if (!contentType.startsWith("image/") && !isVideo(contentType)) {
             log.warn("Unsupported content type '{}' for thumbnail of file {}", contentType, file.getName());
-            throw new org.springframework.web.server.ResponseStatusException(
-                    org.springframework.http.HttpStatus.UNSUPPORTED_MEDIA_TYPE,
+            throw new ResponseStatusException(HttpStatus.UNSUPPORTED_MEDIA_TYPE,
                     "Thumbnails are only supported for image and video files.");
         }
 
+        ThumbnailFormat format = ThumbnailFormat.forSourceType(contentType);
+        StoredThumbnail thumbnail = thumbnailStore.find(id, size, format)
+                .orElseGet(() -> generateAndStore(file, contentType, size, format));
+
         long lastModifiedEpochMs = file.getUpdatedAt().toEpochMilli();
+        return new ThumbnailPayload(thumbnail.contentType(), thumbnail.content(), lastModifiedEpochMs,
+                buildThumbnailETag(id, size, lastModifiedEpochMs, thumbnail.content().length));
+    }
 
-        String outputFormat = isVideo ? "jpg" : resolveOutputFormatFromContentType(contentType);
-        Path cachePath = thumbnailCachePath(id, size, outputFormat);
-        if (Files.exists(cachePath)) {
-            try {
-                byte[] cached = Files.readAllBytes(cachePath);
-                String cachedType = resolveContentTypeFromOutputFormat(outputFormat);
-                return new ThumbnailPayload(cachedType, cached, lastModifiedEpochMs, buildThumbnailETag(id, size, lastModifiedEpochMs, cached.length));
-            } catch (IOException ex) {
-                log.warn("Failed to read thumbnail cache for {}, regenerating", id);
-            }
+    private StoredThumbnail generateAndStore(File file, String contentType, ThumbnailSize size,
+                                             ThumbnailFormat format) {
+        StoredThumbnail source = isVideo(contentType) || isHeic(contentType)
+                ? convertLocally(file, contentType)
+                : new StoredThumbnail(readContent(file), contentType);
+        StoredThumbnail thumbnail = tryBuildThumbnail(source.content(), source.contentType(), size.maxDimensionPx());
+
+        thumbnailStore.save(file.getId(), size, format, thumbnail);
+        if (!fileRepository.existsById(file.getId())) {
+            // Deleted in the meantime, so its thumbnails were deleted before this one was stored.
+            thumbnailStore.deleteAll(List.of(file.getId()));
         }
+        return thumbnail;
+    }
 
-        try {
-            byte[] sourceContent;
-            String sourceContentType;
-            if (isVideo) {
-                log.debug("Extracting video frame for thumbnail: {}", file.getName());
-                byte[] frame = videoFrameExtractor.extractFrame(path);
-                if (frame == null) {
-                    log.warn("ffmpeg returned no frame for video: {}", file.getName());
-                    throw new org.springframework.web.server.ResponseStatusException(
-                            org.springframework.http.HttpStatus.UNPROCESSABLE_ENTITY,
-                            "Could not extract frame from video: " + file.getName());
-                }
-                log.debug("Extracted {} bytes frame from video: {}", frame.length, file.getName());
-                sourceContent = frame;
-                sourceContentType = "image/png";
-            } else if (isHeic(contentType)) {
-                log.debug("Converting HEIC to JPEG for thumbnail: {}", file.getName());
-                byte[] jpeg = heicConverter.convertToJpeg(path);
-                if (jpeg == null) {
-                    log.warn("HEIC conversion returned no data for: {}", file.getName());
-                    throw new org.springframework.web.server.ResponseStatusException(
-                            org.springframework.http.HttpStatus.UNPROCESSABLE_ENTITY,
-                            "Could not convert HEIC image: " + file.getName());
-                }
-                sourceContent = jpeg;
-                sourceContentType = "image/jpeg";
-            } else {
-                sourceContent = Files.readAllBytes(path);
-                sourceContentType = contentType;
-            }
-
-            ThumbnailBinary tb = tryBuildThumbnail(sourceContent, sourceContentType, size.maxDimensionPx());
-
-            try {
-                Files.write(cachePath, tb.content());
-            } catch (IOException ex) {
-                log.warn("Failed to write thumbnail cache for {}: {}", id, ex.getMessage());
-            }
-
-            return new ThumbnailPayload(tb.contentType(), tb.content(), lastModifiedEpochMs, buildThumbnailETag(id, size, lastModifiedEpochMs, tb.content().length));
-        } catch (org.springframework.web.server.ResponseStatusException ex) {
-            throw ex;
+    private byte[] readContent(File file) {
+        String key = StorageKeys.file(file.getOwner().getId(), file.getId());
+        try (InputStream content = fileStorage.open(key)) {
+            return content.readAllBytes();
         } catch (IOException ex) {
-            throw new StorageException("Failed to generate thumbnail for file: " + file.getName(), ex);
+            throw new StorageException("Failed to read object: " + key, ex);
         }
     }
 
-    public String computeBlurHash(Path path) {
-        String contentType;
-        try {
-            contentType = Files.probeContentType(path);
-        } catch (IOException ex) {
-            return null;
+    /**
+     * Does not wait for a free slot: waiting requests would use up threads and database connections.
+     */
+    private StoredThumbnail convertLocally(File file, String contentType) {
+        if (!downloadPermits.tryAcquire()) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "Too many thumbnails are being generated. Try again later.");
         }
+        try (TemporaryFile source = temporaryFiles.download(file)) {
+            return isVideo(contentType)
+                    ? new StoredThumbnail(requireConverted(videoFrameExtractor.extractFrame(source.path()),
+                            "Could not extract frame from video: " + file.getName()), VIDEO_FRAME_TYPE)
+                    : new StoredThumbnail(requireConverted(heicConverter.convertToJpeg(source.path()),
+                            "Could not convert HEIC image: " + file.getName()), CONVERTED_HEIC_TYPE);
+        } finally {
+            downloadPermits.release();
+        }
+    }
 
-        if (contentType == null || contentType.isBlank() || "application/octet-stream".equals(contentType))
-            contentType = guessContentTypeFromName(path.getFileName().toString());
+    private static byte[] requireConverted(byte[] image, String errorMessage) {
+        if (image == null) {
+            log.warn("{}", errorMessage);
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, errorMessage);
+        }
+        return image;
+    }
 
+    public String computeBlurHash(Path path) {
         try {
+            String contentType = mediaTypeOf(path.getFileName().toString());
             BufferedImage image;
-            if (contentType.startsWith("video/")) {
+            if (isVideo(contentType)) {
                 byte[] frame = videoFrameExtractor.extractFrame(path);
                 if (frame == null) return null;
                 image = ImageIO.read(new java.io.ByteArrayInputStream(frame));
@@ -171,62 +167,27 @@ public class ThumbnailService {
         }
     }
 
-    public void deleteThumbnailCache(UUID fileId) {
-        Path dir = thumbnailsDir();
-        if (!Files.isDirectory(dir)) return;
-        String prefix = fileId.toString();
-
-        try (Stream<Path> entries = Files.list(dir)) {
-            entries.filter(p -> p.getFileName().toString().startsWith(prefix))
-                    .forEach(p -> {
-                        try {
-                            Files.deleteIfExists(p);
-                        } catch (IOException ex) {
-                            log.warn("Failed to delete thumbnail cache file {}: {}", p, ex.getMessage());
-                        }
-                    });
-        } catch (IOException ex) {
-            log.warn("Failed to list thumbnail cache dir while cleaning file {}: {}", fileId, ex.getMessage());
-        }
-    }
-
-    private Path thumbnailsDir() {
-        return Path.of(uploadRootPath, ".thumbnails");
-    }
-
-    private Path thumbnailCachePath(UUID fileId, ThumbnailSize size, String format) {
-        return thumbnailsDir().resolve(fileId + "_" + size.queryValue() + "." + format);
-    }
-
     private String buildThumbnailETag(UUID id, ThumbnailSize size, long lastModifiedEpochMs, int contentLength) {
         return "\"" + id + ":" + size.queryValue() + ":" + lastModifiedEpochMs + ":" + contentLength + "\"";
     }
 
-    private String resolveOutputFormatFromContentType(String contentType) {
-        return switch (contentType.toLowerCase()) {
-            case "image/jpeg", "image/jpg", "image/bmp" -> "jpg";
-            case "image/gif" -> "gif";
-            default -> "png";
-        };
-    }
-
-    private ThumbnailBinary tryBuildThumbnail(byte[] originalContent, String contentType, int maxDimensionPx) {
+    private StoredThumbnail tryBuildThumbnail(byte[] originalContent, String contentType, int maxDimensionPx) {
         if (isVectorOrUnsupportedForResize(contentType)) {
-            return new ThumbnailBinary(originalContent, contentType);
+            return new StoredThumbnail(originalContent, contentType);
         }
 
         try (ByteArrayInputStream input = new ByteArrayInputStream(originalContent);
              ByteArrayOutputStream output = new ByteArrayOutputStream()) {
             BufferedImage source = ImageIO.read(input);
             if (source == null) {
-                return new ThumbnailBinary(originalContent, contentType);
+                return new StoredThumbnail(originalContent, contentType);
             }
 
             int sourceWidth = source.getWidth();
             int sourceHeight = source.getHeight();
             int largestDimension = Math.max(sourceWidth, sourceHeight);
             if (largestDimension <= maxDimensionPx) {
-                return new ThumbnailBinary(originalContent, contentType);
+                return new StoredThumbnail(originalContent, contentType);
             }
 
             double ratio = (double) maxDimensionPx / largestDimension;
@@ -248,18 +209,22 @@ public class ThumbnailService {
             String outputFormat = resolveOutputFormat(contentType, resized.getColorModel().hasAlpha());
             boolean writeOk = ImageIO.write(resized, outputFormat, output);
             if (!writeOk) {
-                return new ThumbnailBinary(originalContent, contentType);
+                return new StoredThumbnail(originalContent, contentType);
             }
 
-            return new ThumbnailBinary(output.toByteArray(), resolveContentTypeFromOutputFormat(outputFormat));
+            return new StoredThumbnail(output.toByteArray(), resolveContentTypeFromOutputFormat(outputFormat));
         } catch (IOException ex) {
             log.warn("Failed to resize image, returning original content.", ex);
-            return new ThumbnailBinary(originalContent, contentType);
+            return new StoredThumbnail(originalContent, contentType);
         }
     }
 
+    private String mediaTypeOf(String fileName) {
+        String contentType = ContentTypes.ofFileName(fileName);
+        return ContentTypes.UNKNOWN.equals(contentType) ? guessContentTypeFromName(fileName) : contentType;
+    }
+
     private String guessContentTypeFromName(String fileName) {
-        if (fileName == null) return "application/octet-stream";
         String lower = fileName.toLowerCase();
         if (lower.endsWith(".mp4") || lower.endsWith(".m4v")) return "video/mp4";
         if (lower.endsWith(".mov")) return "video/quicktime";
@@ -272,7 +237,11 @@ public class ThumbnailService {
         if (lower.endsWith(".webp")) return "image/webp";
         if (lower.endsWith(".heic")) return "image/heic";
         if (lower.endsWith(".heif")) return "image/heif";
-        return "application/octet-stream";
+        return ContentTypes.UNKNOWN;
+    }
+
+    private boolean isVideo(String contentType) {
+        return contentType.startsWith("video/");
     }
 
     private boolean isHeic(String contentType) {
@@ -305,7 +274,7 @@ public class ThumbnailService {
             case "png" -> "image/png";
             case "gif" -> "image/gif";
             case "bmp" -> "image/bmp";
-            default -> "application/octet-stream";
+            default -> ContentTypes.UNKNOWN;
         };
     }
 
@@ -316,9 +285,6 @@ public class ThumbnailService {
             String eTag
     ) implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
-    }
-
-    private record ThumbnailBinary(byte[] content, String contentType) {
     }
 
     public enum ThumbnailSize {
@@ -351,7 +317,7 @@ public class ThumbnailService {
                     return value;
                 }
             }
-            throw new StorageException("Unsupported thumbnail size: " + raw);
+            throw new InvalidStorageRequestException("Unsupported thumbnail size: " + raw);
         }
     }
 }

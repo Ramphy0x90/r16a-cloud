@@ -8,7 +8,7 @@ import java.nio.file.Path;
 
 public final class ContentTypes {
 
-    private static final String DEFAULT_CONTENT_TYPE = "application/octet-stream";
+    public static final String UNKNOWN = "application/octet-stream";
 
     private ContentTypes() {
     }
@@ -19,7 +19,7 @@ public final class ContentTypes {
     public static String ofFileName(String fileName) {
         try {
             String contentType = Files.probeContentType(Path.of(fileName));
-            return contentType == null || contentType.isBlank() ? DEFAULT_CONTENT_TYPE : contentType;
+            return contentType == null || contentType.isBlank() ? UNKNOWN : contentType;
         } catch (IOException ex) {
             throw new StorageException("Failed to detect the content type of: " + fileName, ex);
         }

@@ -3,11 +3,8 @@ package com.r16a.r16a_cloud.user;
 import com.r16a.r16a_cloud.exception.ResourceNotFoundException;
 import com.r16a.r16a_cloud.file.FileService;
 import com.r16a.r16a_cloud.file.support.ChunkedUploadService;
-import com.r16a.r16a_cloud.file.support.ThumbnailService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.cache.Cache;
-import org.springframework.cache.CacheManager;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -30,7 +27,6 @@ public class AccountDeletionService {
     private final UserRepository userRepository;
     private final FileService fileService;
     private final ChunkedUploadService chunkedUploadService;
-    private final CacheManager cacheManager;
 
     @Transactional
     public void deleteAccount(UUID userId) {
@@ -38,20 +34,9 @@ public class AccountDeletionService {
                 .orElseThrow(() -> new ResourceNotFoundException("User", "id", userId));
 
         List<UUID> fileIds = fileService.eraseAllOwnedBy(userId);
-        evictThumbnails(fileIds);
         chunkedUploadService.deleteSessionsOwnedBy(userId);
         userRepository.delete(user);
 
         log.info("Deleted account {} ({} files)", userId, fileIds.size());
-    }
-
-    private void evictThumbnails(List<UUID> fileIds) {
-        Cache thumbnails = cacheManager.getCache("thumbnails");
-        if (thumbnails == null) return;
-        for (UUID id : fileIds) {
-            for (ThumbnailService.ThumbnailSize size : ThumbnailService.ThumbnailSize.values()) {
-                thumbnails.evict(id + ":" + size.queryValue());
-            }
-        }
     }
 }

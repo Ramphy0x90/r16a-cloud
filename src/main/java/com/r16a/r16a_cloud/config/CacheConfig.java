@@ -21,6 +21,8 @@ import java.time.Duration;
 @EnableCaching
 public class CacheConfig implements CachingConfigurer {
 
+    public static final String THUMBNAILS = "thumbnails";
+
     private static final Logger log = LoggerFactory.getLogger(CacheConfig.class);
 
     @Bean
@@ -40,7 +42,7 @@ public class CacheConfig implements CachingConfigurer {
                         .fromSerializer(new JdkSerializationRedisSerializer()));
 
         return RedisCacheManager.builder(factory)
-                .withCacheConfiguration("thumbnails", thumbnailConfig)
+                .withCacheConfiguration(THUMBNAILS, thumbnailConfig)
                 .withCacheConfiguration("photoYears", photoYearsConfig)
                 .build();
     }

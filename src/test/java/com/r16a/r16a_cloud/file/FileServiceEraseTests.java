@@ -1,6 +1,6 @@
 package com.r16a.r16a_cloud.file;
 
-import com.r16a.r16a_cloud.file.support.ThumbnailService;
+import com.r16a.r16a_cloud.file.support.ThumbnailStore;
 import com.r16a.r16a_cloud.photo.PhotoService;
 import com.r16a.r16a_cloud.storage.FileStorage;
 import com.r16a.r16a_cloud.storage.LocalFileStorage;
@@ -37,7 +37,7 @@ class FileServiceEraseTests {
     private FileEventRepository fileEventRepository;
 
     @Mock
-    private ThumbnailService thumbnailService;
+    private ThumbnailStore thumbnailStore;
 
     @Mock
     private PhotoService photoService;
@@ -56,8 +56,8 @@ class FileServiceEraseTests {
     }
 
     private FileService service() {
-        return new FileService(fileRepository, null, fileEventRepository, null, thumbnailService, null, photoService,
-                null, storage, null, null, null, null);
+        return new FileService(fileRepository, null, fileEventRepository, null, thumbnailStore, null, photoService,
+                null, storage, null, null, null, null, null);
     }
 
     private File file(User owner, String path, Set<User> sharedWith, Visibility visibility) {
@@ -79,6 +79,7 @@ class FileServiceEraseTests {
         File friendsFile = file(friend, "user_" + friend.getId() + "/x.jpg", Set.of(leaving), Visibility.SHARED);
         when(fileRepository.findAllSharedWithUser(leaving.getId())).thenReturn(List.of(friendsFile));
         when(fileRepository.findByOwnerId(leaving.getId())).thenReturn(List.of(folder, child));
+        folder.setDirectory(true);
         String childKey = StorageKeys.file(leaving.getId(), child.getId());
         String friendsKey = StorageKeys.file(friend.getId(), friendsFile.getId());
         storage.put(childKey, new ByteArrayInputStream(new byte[1]), 1, "text/plain");
@@ -101,8 +102,7 @@ class FileServiceEraseTests {
         verify(photoService).evictYearsCache(leaving.getId());
 
         assertEquals(Set.of(folder.getId(), child.getId()), Set.copyOf(erased));
-        verify(thumbnailService).deleteThumbnailCache(folder.getId());
-        verify(thumbnailService).deleteThumbnailCache(child.getId());
+        verify(thumbnailStore).deleteAll(List.of(child.getId()));
         // No transaction in this test, so storage is removed right away.
         assertTrue(storage.stat(childKey).isEmpty());
         assertTrue(storage.stat(friendsKey).isPresent());

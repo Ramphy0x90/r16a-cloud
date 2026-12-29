@@ -6,7 +6,7 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 import java.nio.file.Path;
 
 /**
- * @param tempDir local scratch space for unfinished uploads, whatever the storage type
+ * @param tempDir local scratch space for unfinished uploads and temporary copies, whatever the storage type
  */
 @ConfigurationProperties(StorageProperties.PREFIX)
 public record StorageProperties(

@@ -31,6 +31,11 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class FileController {
 
+    private static final String CONTENT_TYPE_OPTIONS_HEADER = "X-Content-Type-Options";
+    private static final String CONTENT_SECURITY_POLICY_HEADER = "Content-Security-Policy";
+    private static final String NO_SNIFFING = "nosniff";
+    private static final String NO_ACTIVE_CONTENT = "sandbox; default-src 'none'";
+
     private final FileService fileService;
     private final ThumbnailService thumbnailService;
     private final ChunkedUploadService chunkedUploadService;
@@ -203,11 +208,10 @@ public class FileController {
             return ResponseEntity.status(HttpStatus.NOT_MODIFIED).build();
         }
 
-        return ResponseEntity.ok()
+        return storedContent(HttpStatus.OK, payload.contentType())
                 .cacheControl(CacheControl.maxAge(Duration.ofDays(365)).cachePrivate().immutable())
                 .eTag(payload.eTag())
                 .lastModified(payload.lastModifiedEpochMs())
-                .contentType(MediaType.parseMediaType(payload.contentType()))
                 .body(payload.content());
     }
 
@@ -256,6 +260,17 @@ public class FileController {
         return ResponseEntity.ok(fileService.getEventsSince(ownerId, since, limit, user.getId()));
     }
 
+    /**
+     * Start of every response with user content. Scripts in it must never run on our origin. This is not limited to
+     * the types known to run scripts, because such a list would never be complete.
+     */
+    private static ResponseEntity.BodyBuilder storedContent(HttpStatus status, String contentType) {
+        return ResponseEntity.status(status)
+                .contentType(MediaType.parseMediaType(contentType))
+                .header(CONTENT_TYPE_OPTIONS_HEADER, NO_SNIFFING)
+                .header(CONTENT_SECURITY_POLICY_HEADER, NO_ACTIVE_CONTENT);
+    }
+
     private ResponseEntity<StreamingResponseBody> buildResponse(DownloadPayload payload, String rangeHeader) {
         return rangeHeader != null && payload.supportsRanges()
                 ? buildRangeResponse(payload, rangeHeader)
@@ -270,8 +285,7 @@ public class FileController {
     }
 
     private ResponseEntity<StreamingResponseBody> buildDownloadResponse(DownloadPayload payload) {
-        ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
-                .contentType(MediaType.parseMediaType(payload.contentType()))
+        ResponseEntity.BodyBuilder builder = storedContent(HttpStatus.OK, payload.contentType())
                 .header(HttpHeaders.CONTENT_DISPOSITION, contentDisposition(payload))
                 .header(HttpHeaders.ACCEPT_RANGES, payload.supportsRanges() ? "bytes" : "none");
 
@@ -315,8 +329,7 @@ public class FileController {
                     .build();
         }
 
-        return ResponseEntity.status(HttpStatus.PARTIAL_CONTENT)
-                .contentType(MediaType.parseMediaType(payload.contentType()))
+        return storedContent(HttpStatus.PARTIAL_CONTENT, payload.contentType())
                 .header(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + end + "/" + total)
                 .header(HttpHeaders.ACCEPT_RANGES, "bytes")
                 .header(HttpHeaders.CONTENT_DISPOSITION, contentDisposition(payload))

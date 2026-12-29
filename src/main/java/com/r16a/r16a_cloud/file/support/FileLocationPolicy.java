@@ -5,7 +5,7 @@ import com.r16a.r16a_cloud.exception.ResourceAlreadyExistsException;
 import com.r16a.r16a_cloud.exception.ResourceNotFoundException;
 import com.r16a.r16a_cloud.file.File;
 import com.r16a.r16a_cloud.file.FileRepository;
-import org.springframework.beans.factory.annotation.Value;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Path;
@@ -16,18 +16,17 @@ import java.util.UUID;
  * Single place that decides where a file may be placed and what it may be called.
  */
 @Component
+@RequiredArgsConstructor
 public class FileLocationPolicy {
 
+    /**
+     * Start of every logical path. Nothing exists there on disk: it only keeps new paths like the existing ones.
+     */
+    private static final String LOGICAL_ROOT = "/app/uploads";
     private static final String OWNER_FOLDER_PREFIX = "user_";
     private static final Set<String> RELATIVE_NAMES = Set.of(".", "..");
 
     private final FileRepository fileRepository;
-    private final String uploadRootPath;
-
-    public FileLocationPolicy(FileRepository fileRepository, @Value("${app.upload.path}") String uploadRootPath) {
-        this.fileRepository = fileRepository;
-        this.uploadRootPath = uploadRootPath;
-    }
 
     /**
      * Reduces the name sent with an upload to a single path segment.
@@ -94,7 +93,7 @@ public class FileLocationPolicy {
     public String resolveLogicalPath(UUID ownerId, File parent, String name) {
         Path folder = parent != null
                 ? Path.of(parent.getFsPath())
-                : Path.of(uploadRootPath).resolve(OWNER_FOLDER_PREFIX + ownerId).normalize();
+                : Path.of(LOGICAL_ROOT, OWNER_FOLDER_PREFIX + ownerId);
         Path target = folder.resolve(name).normalize();
 
         if (!target.startsWith(folder) || target.equals(folder)) {

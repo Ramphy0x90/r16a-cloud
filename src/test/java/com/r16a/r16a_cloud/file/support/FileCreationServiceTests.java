@@ -76,7 +76,7 @@ class FileCreationServiceTests {
         when(userService.findUsersByIdsOrThrow(any())).thenReturn(new HashSet<>());
         when(fileRepository.save(any(File.class))).thenAnswer(invocation -> invocation.getArgument(0));
         service = new FileCreationService(fileRepository, userService,
-                new FileLocationPolicy(fileRepository, "/uploads"), fileEventRecorder, thumbnailService,
+                new FileLocationPolicy(fileRepository), fileEventRecorder, thumbnailService,
                 mediaDateExtractor, photoService, new LocalFileStorage(storageRoot),
                 new TransactionTemplate(transactionManager));
     }

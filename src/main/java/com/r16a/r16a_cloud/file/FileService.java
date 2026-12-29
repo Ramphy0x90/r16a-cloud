@@ -11,8 +11,9 @@ import com.r16a.r16a_cloud.file.support.FileCreationService;
 import com.r16a.r16a_cloud.file.support.FileEventRecorder;
 import com.r16a.r16a_cloud.file.support.FileLocationPolicy;
 import com.r16a.r16a_cloud.file.support.FileZipService;
-import com.r16a.r16a_cloud.file.support.TemporaryUpload;
-import com.r16a.r16a_cloud.file.support.ThumbnailService;
+import com.r16a.r16a_cloud.file.support.TemporaryFile;
+import com.r16a.r16a_cloud.file.support.TemporaryFiles;
+import com.r16a.r16a_cloud.file.support.ThumbnailStore;
 import com.r16a.r16a_cloud.photo.PhotoService;
 import com.r16a.r16a_cloud.storage.FileStorage;
 import com.r16a.r16a_cloud.storage.StorageKeys;
@@ -21,8 +22,6 @@ import com.r16a.r16a_cloud.user.UserRepository;
 import com.r16a.r16a_cloud.user.UserService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.cache.annotation.CacheEvict;
-import org.springframework.cache.annotation.Caching;
 import org.springframework.data.domain.*;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -47,7 +46,7 @@ public class FileService {
     private final UserRepository userRepository;
     private final FileEventRepository fileEventRepository;
     private final DownloadTokenService downloadTokenService;
-    private final ThumbnailService thumbnailService;
+    private final ThumbnailStore thumbnailStore;
     private final FileZipService fileZipService;
     private final PhotoService photoService;
     private final FileAccessPolicy fileAccessPolicy;
@@ -56,6 +55,7 @@ public class FileService {
     private final FileEventRecorder fileEventRecorder;
     private final FileCreationService fileCreationService;
     private final UserService userService;
+    private final TemporaryFiles temporaryFiles;
 
     public FileResponse getFileById(UUID id, UUID requesterId) {
         return FileResponse.from(fileAccessPolicy.requireReadable(id, requesterId));
@@ -112,10 +112,8 @@ public class FileService {
         String fileName = FileLocationPolicy.requireUploadName(upload.getOriginalFilename());
         NewFile newFile = new NewFile(ownerId, parentId, fileName, description, visibility, sharedWithIds);
 
-        try (TemporaryUpload temporary = new TemporaryUpload(upload, fileName)) {
+        try (TemporaryFile temporary = temporaryFiles.fromUpload(upload, fileName)) {
             return fileCreationService.createFile(newFile, temporary.path());
-        } catch (IOException ex) {
-            throw new StorageException("Failed to read uploaded file: " + fileName, ex);
         }
     }
 
@@ -177,10 +175,6 @@ public class FileService {
     }
 
     @Transactional
-    @Caching(evict = {
-            @CacheEvict(value = "thumbnails", key = "#id + ':small'"),
-            @CacheEvict(value = "thumbnails", key = "#id + ':medium'")
-    })
     public void deleteFile(UUID id, UUID requesterId) {
         File file = fileAccessPolicy.requireOwned(id, requesterId);
         photoService.evictYearsCache(file.getOwner().getId());
@@ -189,16 +183,17 @@ public class FileService {
         List<File> subtree = findSubtree(file);
         // Children go before their parents.
         subtree.reversed().forEach(fileRepository::delete);
+        List<File> files = withoutFolders(subtree);
         afterCommit(() -> {
-            deleteObjects(subtree);
-            thumbnailService.deleteThumbnailCache(id);
+            deleteObjects(files);
+            thumbnailStore.deleteAll(idsOf(files));
         });
     }
 
     /**
      * Erases every file [ownerId] owns and removes them from other users' share lists — the
      * file half of account deletion. Database rows go in the caller's transaction; the stored
-     * objects and thumbnail files are deleted only after it commits, so a rollback never
+     * objects and thumbnails are deleted only after it commits, so a rollback never
      * leaves rows pointing at missing content. Returns the erased file ids.
      */
     @Transactional
@@ -210,7 +205,6 @@ public class FileService {
         }
 
         List<File> owned = fileRepository.findByOwnerId(ownerId);
-        List<UUID> ids = owned.stream().map(File::getId).toList();
         // Deepest paths first: children go before their parents.
         owned.stream()
                 .sorted(Comparator.comparingInt((File f) -> Path.of(f.getFsPath()).getNameCount()).reversed())
@@ -220,9 +214,17 @@ public class FileService {
 
         afterCommit(() -> {
             deleteOwnerObjects(ownerId);
-            ids.forEach(thumbnailService::deleteThumbnailCache);
+            thumbnailStore.deleteAll(idsOf(withoutFolders(owned)));
         });
-        return ids;
+        return idsOf(owned);
+    }
+
+    private static List<File> withoutFolders(List<File> files) {
+        return files.stream().filter(file -> !file.isDirectory()).toList();
+    }
+
+    private static List<UUID> idsOf(List<File> files) {
+        return files.stream().map(File::getId).toList();
     }
 
     public DownloadPayload downloadSingle(UUID id, UUID requesterId) {
@@ -268,7 +270,7 @@ public class FileService {
      * Runs after the rows are gone, so a failure only leaves orphans and must not fail the request.
      */
     private void deleteObjects(List<File> files) {
-        List<String> keys = files.stream().filter(file -> !file.isDirectory()).map(FileService::storageKey).toList();
+        List<String> keys = files.stream().map(FileService::storageKey).toList();
         try {
             fileStorage.deleteAll(keys);
         } catch (RuntimeException ex) {
