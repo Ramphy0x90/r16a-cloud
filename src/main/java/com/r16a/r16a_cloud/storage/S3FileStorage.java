@@ -10,6 +10,7 @@ import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
 import software.amazon.awssdk.services.s3.model.S3Error;
+import software.amazon.awssdk.services.s3.model.S3Object;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -92,6 +93,17 @@ public class S3FileStorage implements FileStorage {
         for (int from = 0; from < allKeys.size(); from += MAX_KEYS_PER_DELETE) {
             int to = Math.min(from + MAX_KEYS_PER_DELETE, allKeys.size());
             deleteBatch(allKeys.subList(from, to));
+        }
+    }
+
+    @Override
+    public void deletePrefix(String prefix) {
+        String validPrefix = new KeyPrefix(prefix).value();
+        try {
+            client.listObjectsV2Paginator(request -> request.bucket(bucket).prefix(validPrefix))
+                    .forEach(page -> deleteAll(page.contents().stream().map(S3Object::key).toList()));
+        } catch (SdkException ex) {
+            throw new StorageException("Failed to list objects under: " + prefix, ex);
         }
     }
 

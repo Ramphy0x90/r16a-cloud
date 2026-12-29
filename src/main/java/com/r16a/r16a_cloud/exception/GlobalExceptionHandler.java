@@ -57,12 +57,14 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(StorageException.class)
     public ResponseEntity<ErrorResponse> handleStorage(StorageException ex) {
         log.error("Storage failure", ex);
-        return storageError(STORAGE_FAILURE_MESSAGE);
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .body(ErrorResponse.of(500, "Internal Server Error", STORAGE_FAILURE_MESSAGE));
     }
 
     @ExceptionHandler(InvalidStorageRequestException.class)
     public ResponseEntity<ErrorResponse> handleInvalidStorageRequest(InvalidStorageRequestException ex) {
-        return storageError(ex.getMessage());
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(ErrorResponse.of(400, "Bad Request", ex.getMessage()));
     }
 
     @ExceptionHandler(ResponseStatusException.class)
@@ -92,11 +94,6 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ErrorResponse> handleUnexpected(Exception ex) {
         log.error("Unhandled exception", ex);
         String message = ex.getMessage() != null ? ex.getMessage() : "Unexpected internal server error.";
-        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(ErrorResponse.of(500, "Internal Server Error", message));
-    }
-
-    private static ResponseEntity<ErrorResponse> storageError(String message) {
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .body(ErrorResponse.of(500, "Internal Server Error", message));
     }

@@ -1,12 +1,18 @@
 package com.r16a.r16a_cloud.file;
 
 import com.r16a.r16a_cloud.exception.InvalidStorageRequestException;
+import com.r16a.r16a_cloud.exception.ResourceAlreadyExistsException;
 import com.r16a.r16a_cloud.exception.StorageException;
+import com.r16a.r16a_cloud.file.dto.ChunkUploadInitRequest;
 import com.r16a.r16a_cloud.file.dto.CreateFileRequest;
 import com.r16a.r16a_cloud.file.dto.FileResponse;
 import com.r16a.r16a_cloud.file.dto.UpdateFileRequest;
+import com.r16a.r16a_cloud.file.support.ChunkedUploadService;
 import com.r16a.r16a_cloud.file.support.DownloadTokenService;
 import com.r16a.r16a_cloud.file.support.FileAccessPolicy;
+import com.r16a.r16a_cloud.file.support.FileCreationService;
+import com.r16a.r16a_cloud.file.support.FileEventRecorder;
+import com.r16a.r16a_cloud.file.support.FileLocationPolicy;
 import com.r16a.r16a_cloud.file.support.FileZipService;
 import com.r16a.r16a_cloud.file.support.MediaDateExtractor;
 import com.r16a.r16a_cloud.file.support.ThumbnailService;
@@ -14,8 +20,13 @@ import com.r16a.r16a_cloud.photo.PhotoService;
 import com.r16a.r16a_cloud.storage.FileStorage;
 import com.r16a.r16a_cloud.storage.LocalFileStorage;
 import com.r16a.r16a_cloud.storage.StorageKeys;
+import com.r16a.r16a_cloud.storage.StorageProperties;
+import com.r16a.r16a_cloud.storage.StorageType;
 import com.r16a.r16a_cloud.user.User;
 import com.r16a.r16a_cloud.user.UserRepository;
+import com.r16a.r16a_cloud.user.UserService;
+import jakarta.persistence.EntityManagerFactory;
+import org.hibernate.engine.spi.SessionImplementor;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -28,23 +39,31 @@ import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.orm.jpa.EntityManagerHolder;
+import org.springframework.orm.jpa.support.OpenEntityManagerInViewInterceptor;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.web.method.annotation.AuthenticationPrincipalArgumentResolver;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.servlet.handler.WebRequestHandlerInterceptorAdapter;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -54,8 +73,13 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -66,7 +90,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  */
 @DataJpaTest(properties = {"spring.flyway.enabled=false", "spring.jpa.hibernate.ddl-auto=create-drop"})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
-@Import({FileService.class, FileAccessPolicy.class, FileServiceStorageTests.StorageTestConfiguration.class})
+@Import({FileService.class, FileAccessPolicy.class, FileLocationPolicy.class, FileEventRecorder.class,
+        FileCreationService.class, ChunkedUploadService.class, UserService.class,
+        FileServiceStorageTests.StorageTestConfiguration.class})
 class FileServiceStorageTests {
 
     private static final String CONTENT = "0123456789";
@@ -74,6 +100,8 @@ class FileServiceStorageTests {
 
     @TempDir
     static Path storageRoot;
+    @TempDir
+    static Path tempDir;
 
     @Autowired
     private FileService service;
@@ -81,8 +109,12 @@ class FileServiceStorageTests {
     private FileRepository fileRepository;
     @Autowired
     private UserRepository userRepository;
-    @Autowired
+    @MockitoSpyBean
     private FileStorage storage;
+    @Autowired
+    private ChunkedUploadService chunkedUploadService;
+    @Autowired
+    private EntityManagerFactory entityManagerFactory;
     @Autowired
     private FileAccessPolicy fileAccessPolicy;
     @Autowired
@@ -107,8 +139,11 @@ class FileServiceStorageTests {
         owner = userRepository.save(User.builder().username(UUID.randomUUID().toString()).displayName("Owner").build());
         SecurityContextHolder.getContext()
                 .setAuthentication(new UsernamePasswordAuthenticationToken(owner, null, List.of()));
+        OpenEntityManagerInViewInterceptor openInView = new OpenEntityManagerInViewInterceptor();
+        openInView.setEntityManagerFactory(entityManagerFactory);
         mockMvc = MockMvcBuilders
-                .standaloneSetup(new FileController(service, thumbnailService, null, null, fileAccessPolicy))
+                .standaloneSetup(new FileController(service, thumbnailService, chunkedUploadService, null, fileAccessPolicy))
+                .addInterceptors(new WebRequestHandlerInterceptorAdapter(openInView))
                 .setCustomArgumentResolvers(new AuthenticationPrincipalArgumentResolver())
                 .build();
     }
@@ -130,6 +165,52 @@ class FileServiceStorageTests {
                 .andExpect(header().string(HttpHeaders.CONTENT_TYPE, "text/plain"))
                 .andExpect(header().longValue(HttpHeaders.CONTENT_LENGTH, CONTENT.length()))
                 .andExpect(header().string(HttpHeaders.ACCEPT_RANGES, "bytes"));
+    }
+
+    @Test
+    void uploadHoldsNoDatabaseConnectionWhileStoring() throws Exception {
+        List<Boolean> connectedDuringPut = recordConnectionDuringPut();
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/fs/upload")
+                        .file(multipart("notes.txt")).param("ownerId", owner.getId().toString()))
+                .andExpect(status().isCreated());
+
+        assertEquals(List.of(false), connectedDuringPut);
+    }
+
+    @Test
+    void chunkedUploadHoldsNoDatabaseConnectionAndCanBeDownloaded() throws Exception {
+        List<Boolean> connectedDuringPut = recordConnectionDuringPut();
+        UUID uploadId = chunkedUploadService.initChunkedUpload(new ChunkUploadInitRequest(owner.getId(), null,
+                "chunked.txt", CONTENT.length(), null, null, null, null), owner.getId()).uploadId();
+        chunkedUploadService.uploadChunk(uploadId, owner.getId(),
+                new ByteArrayInputStream(CONTENT.getBytes(StandardCharsets.UTF_8)));
+
+        mockMvc.perform(post("/api/fs/upload/{id}/complete", uploadId)).andExpect(status().isCreated());
+
+        assertEquals(List.of(false), connectedDuringPut);
+        File file = fileRepository.findByOwnerId(owner.getId()).getFirst();
+        download(file.getId(), null).andExpect(content().string(CONTENT));
+    }
+
+    @Test
+    void uploadWithATakenNameIsRejectedAndRemovesItsObject() {
+        upload("notes.txt", null);
+        Set<Path> before = storedFiles();
+
+        assertThrows(ResourceAlreadyExistsException.class, () -> upload("notes.txt", null));
+
+        assertEquals(before, storedFiles());
+    }
+
+    @Test
+    void uploadIntoAFileIsRejectedAndRemovesItsObject() {
+        FileResponse notAFolder = upload("notes.txt", null);
+        Set<Path> before = storedFiles();
+
+        assertThrows(InvalidStorageRequestException.class, () -> upload("child.txt", notAFolder.id()));
+
+        assertEquals(before, storedFiles());
     }
 
     @Test
@@ -219,7 +300,7 @@ class FileServiceStorageTests {
     }
 
     @Test
-    void failedCommitOnUploadRemovesTheObject() {
+    void rowRejectedByTheDatabaseRemovesTheObject() {
         Set<Path> before = storedFiles();
         String tooLong = "x".repeat(LONGER_THAN_THE_COLUMN);
 
@@ -241,11 +322,23 @@ class FileServiceStorageTests {
 
     @Test
     void rowsSavedWithoutAnIdStillGetOne() {
-        // ChunkedUploadService saves files this way.
         File saved = fileRepository.save(
                 File.builder().name("chunked.bin").fsPath("/chunked.bin").owner(owner).build());
 
         assertTrue(fileRepository.existsById(saved.getId()));
+    }
+
+    /** Whether the request's database session had a connection each time something was stored. */
+    private List<Boolean> recordConnectionDuringPut() {
+        List<Boolean> connected = new ArrayList<>();
+        doAnswer(invocation -> {
+            EntityManagerHolder holder =
+                    (EntityManagerHolder) TransactionSynchronizationManager.getResource(entityManagerFactory);
+            connected.add(holder.getEntityManager().unwrap(SessionImplementor.class)
+                    .getJdbcCoordinator().getLogicalConnection().isPhysicallyConnected());
+            return invocation.callRealMethod();
+        }).when(storage).put(anyString(), any(), anyLong(), anyString());
+        return connected;
     }
 
     private FileResponse upload(String name, UUID parentId) {
@@ -292,6 +385,11 @@ class FileServiceStorageTests {
         @Bean
         FileStorage fileStorage() {
             return new LocalFileStorage(storageRoot);
+        }
+
+        @Bean
+        StorageProperties storageProperties() {
+            return new StorageProperties(StorageType.LOCAL, tempDir, null, null);
         }
     }
 }

@@ -13,10 +13,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.ByteArrayInputStream;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
@@ -24,7 +22,6 @@ import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.verify;
@@ -46,9 +43,6 @@ class FileServiceEraseTests {
     private PhotoService photoService;
 
     @TempDir
-    Path uploadRoot;
-
-    @TempDir
     Path storageRoot;
 
     private FileStorage storage;
@@ -62,17 +56,15 @@ class FileServiceEraseTests {
     }
 
     private FileService service() {
-        FileService service = new FileService(
-                fileRepository, null, fileEventRepository, null, thumbnailService, null, null, photoService, null, storage);
-        ReflectionTestUtils.setField(service, "uploadRootPath", uploadRoot.toString());
-        return service;
+        return new FileService(fileRepository, null, fileEventRepository, null, thumbnailService, null, photoService,
+                null, storage, null, null, null, null);
     }
 
     private File file(User owner, String path, Set<User> sharedWith, Visibility visibility) {
         return File.builder()
                 .id(UUID.randomUUID())
                 .name(Path.of(path).getFileName().toString())
-                .fsPath(uploadRoot.resolve(path).toString())
+                .fsPath(path)
                 .owner(owner)
                 .sharedWith(new HashSet<>(sharedWith))
                 .visibility(visibility)
@@ -80,21 +72,20 @@ class FileServiceEraseTests {
     }
 
     @Test
-    void erasesOwnedFilesChildrenFirstAndLeavesOthersShares() throws Exception {
+    void erasesOwnedFilesChildrenFirstAndLeavesOthersShares() {
         String root = "user_" + leaving.getId();
         File folder = file(leaving, root + "/docs", Set.of(), Visibility.PRIVATE);
         File child = file(leaving, root + "/docs/a.txt", Set.of(), Visibility.PRIVATE);
         File friendsFile = file(friend, "user_" + friend.getId() + "/x.jpg", Set.of(leaving), Visibility.SHARED);
         when(fileRepository.findAllSharedWithUser(leaving.getId())).thenReturn(List.of(friendsFile));
         when(fileRepository.findByOwnerId(leaving.getId())).thenReturn(List.of(folder, child));
-        folder.setDirectory(true);
         String childKey = StorageKeys.file(leaving.getId(), child.getId());
         String friendsKey = StorageKeys.file(friend.getId(), friendsFile.getId());
         storage.put(childKey, new ByteArrayInputStream(new byte[1]), 1, "text/plain");
         storage.put(friendsKey, new ByteArrayInputStream(new byte[1]), 1, "image/jpeg");
-        // Chunked uploads still write to the old folder tree.
-        Files.createDirectories(uploadRoot.resolve(root).resolve("docs"));
-        Files.writeString(uploadRoot.resolve(root).resolve("docs/b.txt"), "secret");
+        // An orphan without a row, for example from an upload that failed half-way.
+        String orphanKey = StorageKeys.file(leaving.getId(), UUID.randomUUID());
+        storage.put(orphanKey, new ByteArrayInputStream(new byte[1]), 1, "text/plain");
 
         List<UUID> erased = service().eraseAllOwnedBy(leaving.getId());
 
@@ -115,6 +106,6 @@ class FileServiceEraseTests {
         // No transaction in this test, so storage is removed right away.
         assertTrue(storage.stat(childKey).isEmpty());
         assertTrue(storage.stat(friendsKey).isPresent());
-        assertFalse(Files.exists(uploadRoot.resolve(root)));
+        assertTrue(storage.stat(orphanKey).isEmpty());
     }
 }

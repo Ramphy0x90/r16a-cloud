@@ -38,9 +38,9 @@ class GlobalExceptionHandlerTests {
     }
 
     @Test
-    void invalidRequestsKeepTheirMessage() throws Exception {
+    void invalidRequestsAreBadRequestsWithTheirMessage() throws Exception {
         mockMvc.perform(get("/invalid"))
-                .andExpect(status().isInternalServerError())
+                .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.message").value(CLIENT_MESSAGE));
     }
 

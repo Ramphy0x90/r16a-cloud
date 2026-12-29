@@ -21,6 +21,11 @@ class StorageKeysTests {
                 StorageKeys.file(OWNER_ID, FILE_ID));
     }
 
+    @Test
+    void ownerPrefixCoversExactlyTheFilesOfOneOwner() {
+        assertEquals("users/11111111-1111-1111-1111-111111111111/", StorageKeys.ownerPrefix(OWNER_ID));
+    }
+
     @ParameterizedTest
     @CsvSource({
             "SMALL, JPG, small.jpg",

@@ -12,7 +12,9 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 
+import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 @Slf4j
@@ -30,6 +32,22 @@ public class UserService {
         return findUserById(id).orElseThrow(
                 () -> new ResourceNotFoundException("User", "id", id)
         );
+    }
+
+    /**
+     * Returns an empty, modifiable set when no ids are given.
+     */
+    public Set<User> findUsersByIdsOrThrow(Set<UUID> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return new HashSet<>();
+        }
+
+        Set<User> users = new HashSet<>(userRepository.findAllById(ids));
+        if (users.size() != ids.size()) {
+            throw new ResourceNotFoundException("User", "ids", ids);
+        }
+
+        return users;
     }
 
     public Optional<User> getUserByUsername(String username) {

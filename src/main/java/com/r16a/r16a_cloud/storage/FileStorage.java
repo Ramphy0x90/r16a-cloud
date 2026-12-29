@@ -51,4 +51,11 @@ public interface FileStorage {
      * Deletes many objects. Missing objects are not an error. Not atomic: on failure some may already be deleted.
      */
     void deleteAll(Collection<String> keys);
+
+    /**
+     * Deletes every object whose key starts with the prefix. Not atomic: on failure some may already be deleted.
+     *
+     * @param prefix must end with a slash
+     */
+    void deletePrefix(String prefix);
 }

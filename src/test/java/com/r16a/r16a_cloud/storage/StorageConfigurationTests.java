@@ -5,6 +5,8 @@ import org.springframework.boot.test.context.ConfigDataApplicationContextInitial
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import software.amazon.awssdk.services.s3.S3Client;
 
+import java.nio.file.Path;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -23,6 +25,8 @@ class StorageConfigurationTests {
         runner.run(context -> {
             assertThat(context).getBean(FileStorage.class).isInstanceOf(LocalFileStorage.class);
             assertThat(context).doesNotHaveBean(S3Client.class);
+            assertThat(context.getBean(StorageProperties.class).tempDir())
+                    .isEqualTo(Path.of(System.getProperty("java.io.tmpdir")));
         });
     }
 

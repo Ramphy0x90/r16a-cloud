@@ -2,6 +2,7 @@ package com.r16a.r16a_cloud.storage;
 
 import com.r16a.r16a_cloud.exception.StorageException;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.util.FileSystemUtils;
 
 import java.io.EOFException;
 import java.io.IOException;
@@ -114,6 +115,16 @@ public class LocalFileStorage implements FileStorage {
     @Override
     public void deleteAll(Collection<String> keys) {
         keys.forEach(this::delete);
+    }
+
+    @Override
+    public void deletePrefix(String prefix) {
+        Path directory = resolve(new KeyPrefix(prefix).value());
+        try {
+            FileSystemUtils.deleteRecursively(directory);
+        } catch (IOException ex) {
+            throw new StorageException("Failed to delete objects under: " + prefix, ex);
+        }
     }
 
     private Path resolve(String key) {

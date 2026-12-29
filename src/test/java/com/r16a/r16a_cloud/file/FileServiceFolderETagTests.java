@@ -23,7 +23,7 @@ class FileServiceFolderETagTests {
     private final Instant newest = Instant.parse("2026-10-03T12:00:00Z");
 
     private FileService service() {
-        return new FileService(fileRepository, null, null, null, null, null, null, null, null, null);
+        return new FileService(fileRepository, null, null, null, null, null, null, null, null, null, null, null, null);
     }
 
     @Test

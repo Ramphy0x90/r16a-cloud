@@ -26,21 +26,4 @@ public final class TransactionCallbacks {
             }
         });
     }
-
-    /**
-     * Runs the action if the current transaction rolls back, including when the commit itself fails.
-     * Not run when the outcome is unknown.
-     *
-     * @throws IllegalStateException if there is no transaction
-     */
-    public static void afterRollback(Runnable action) {
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCompletion(int status) {
-                if (status == STATUS_ROLLED_BACK) {
-                    action.run();
-                }
-            }
-        });
-    }
 }

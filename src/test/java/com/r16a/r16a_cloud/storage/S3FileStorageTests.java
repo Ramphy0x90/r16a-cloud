@@ -151,6 +151,34 @@ class S3FileStorageTests {
     }
 
     @Test
+    void deletePrefixDeletesEveryListedPage() {
+        responder = request -> switch (request.method()) {
+            case "GET" -> new StubResponse(200, request.line().contains("continuation-token=next")
+                    ? listing("users/1/b", "<IsTruncated>false</IsTruncated>")
+                    : listing("users/1/a", "<IsTruncated>true</IsTruncated>"
+                            + "<NextContinuationToken>next</NextContinuationToken>"));
+            default -> new StubResponse(200, "<DeleteResult/>");
+        };
+
+        storage.deletePrefix("users/1/");
+
+        assertThat(requests).filteredOn(request -> request.method().equals("GET")).hasSize(2)
+                .allSatisfy(request -> assertThat(request.line()).contains("prefix=users%2F1%2F"));
+        assertThat(requests).filteredOn(request -> request.method().equals("POST"))
+                .extracting(RecordedRequest::body)
+                .satisfiesExactly(
+                        first -> assertThat(first).contains("<Key>users/1/a</Key>"),
+                        second -> assertThat(second).contains("<Key>users/1/b</Key>"));
+    }
+
+    @Test
+    void deletePrefixRefusesToDeleteTheWholeBucket() {
+        assertThatThrownBy(() -> storage.deletePrefix("")).isInstanceOf(IllegalArgumentException.class);
+
+        assertThat(requests).isEmpty();
+    }
+
+    @Test
     void deleteAllReportsRealFailures() {
         responder = request -> new StubResponse(200, deleteResult("AccessDenied"));
 
@@ -188,6 +216,10 @@ class S3FileStorageTests {
 
     private static String error(String code) {
         return "<Error><Code>%s</Code><Message>stub</Message></Error>".formatted(code);
+    }
+
+    private static String listing(String key, String paging) {
+        return "<ListBucketResult><Contents><Key>%s</Key></Contents>%s</ListBucketResult>".formatted(key, paging);
     }
 
     private static String deleteResult(String errorCode) {

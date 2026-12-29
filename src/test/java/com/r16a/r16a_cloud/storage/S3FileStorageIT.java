@@ -115,6 +115,20 @@ class S3FileStorageIT {
         assertTrue(listKeys(batchPrefix).isEmpty());
     }
 
+    @Test
+    void deletePrefixRemovesEveryPageAndNothingElse() {
+        String prefix = PREFIX + "prefix/1/";
+        String sibling = PREFIX + "prefix/10/file";
+        IntStream.range(0, BATCH_OBJECTS).forEach(i -> put(prefix + i, 1));
+        put(sibling, 1);
+
+        storage.deletePrefix(prefix);
+        storage.deletePrefix(prefix);
+
+        assertTrue(listKeys(prefix).isEmpty());
+        assertTrue(storage.stat(sibling).isPresent());
+    }
+
     private static byte[] put(String key, int length) {
         byte[] content = new byte[length];
         new Random(length).nextBytes(content);

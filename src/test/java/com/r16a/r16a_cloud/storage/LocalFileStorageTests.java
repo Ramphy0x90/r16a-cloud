@@ -132,6 +132,38 @@ class LocalFileStorageTests {
         assertTrue(storage.stat("c").isPresent());
     }
 
+    @Test
+    void deletePrefixRemovesTheWholeTreeAndNothingElse() {
+        put("users/1/a", "1");
+        put("users/1/nested/b", "2");
+        put("users/10/c", "3");
+
+        storage.deletePrefix("users/1/");
+        storage.deletePrefix("users/1/");
+
+        assertTrue(storage.stat("users/1/a").isEmpty());
+        assertTrue(storage.stat("users/1/nested/b").isEmpty());
+        assertTrue(storage.stat("users/10/c").isPresent());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"./", "../", "../root-sibling/", "users/../", "users/../../outside/"})
+    void prefixesThatReachTheRootOrLeaveItAreRejected(String prefix) throws IOException {
+        put(KEY, "content");
+        Path outside = Files.writeString(tempDir.resolve("outside"), "content");
+
+        assertThrows(StorageException.class, () -> storage.deletePrefix(prefix));
+
+        assertTrue(storage.stat(KEY).isPresent());
+        assertTrue(Files.exists(outside));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "/", "/etc/", "users/1"})
+    void prefixesThatAreNotARelativeDirectoryAreRejected(String prefix) {
+        assertThrows(IllegalArgumentException.class, () -> storage.deletePrefix(prefix));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"", ".", "../outside", "users/../../outside", "/etc/passwd", "../root-sibling/x", "a\0b"})
     void keysOutsideTheRootAreRejected(String key) {

@@ -9,14 +9,21 @@ import java.util.UUID;
  */
 public final class StorageKeys {
 
-    private static final String FILE_KEY = "users/%s/%s";
+    private static final String OWNER_PREFIX = "users/%s/";
     private static final String THUMBNAIL_KEY = "thumbnails/%s_%s.%s";
 
     private StorageKeys() {
     }
 
     public static String file(UUID ownerId, UUID fileId) {
-        return FILE_KEY.formatted(requireId(ownerId, "ownerId"), requireId(fileId, "fileId"));
+        return ownerPrefix(ownerId) + requireId(fileId, "fileId");
+    }
+
+    /**
+     * Prefix of all files of a user, and of nothing else.
+     */
+    public static String ownerPrefix(UUID ownerId) {
+        return OWNER_PREFIX.formatted(requireId(ownerId, "ownerId"));
     }
 
     public static String thumbnail(UUID fileId, ThumbnailSize size, ThumbnailFormat format) {

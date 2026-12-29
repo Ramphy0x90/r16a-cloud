@@ -1,24 +1,18 @@
 package com.r16a.r16a_cloud.file.support;
 
-import com.r16a.r16a_cloud.exception.ResourceAlreadyExistsException;
+import com.r16a.r16a_cloud.exception.InvalidStorageRequestException;
 import com.r16a.r16a_cloud.exception.ResourceNotFoundException;
 import com.r16a.r16a_cloud.exception.StorageException;
 import com.r16a.r16a_cloud.file.File;
-import com.r16a.r16a_cloud.file.FileEvent;
-import com.r16a.r16a_cloud.file.FileEventRepository;
-import com.r16a.r16a_cloud.file.FileEventType;
-import com.r16a.r16a_cloud.file.FileRepository;
-import com.r16a.r16a_cloud.file.Visibility;
-import com.r16a.r16a_cloud.photo.PhotoService;
+import com.r16a.r16a_cloud.file.NewFile;
 import com.r16a.r16a_cloud.file.dto.*;
-import com.r16a.r16a_cloud.user.User;
-import com.r16a.r16a_cloud.user.UserRepository;
+import com.r16a.r16a_cloud.storage.StorageProperties;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.FileSystemUtils;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.*;
@@ -30,6 +24,7 @@ import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 
 @Slf4j
@@ -39,15 +34,15 @@ public class ChunkedUploadService {
 
     private static final JsonMapper SESSION_JSON = JsonMapper.builder().build();
 
-    private final FileRepository fileRepository;
-    private final UserRepository userRepository;
-    private final FileEventRepository fileEventRepository;
-    private final ThumbnailService thumbnailService;
-    private final MediaDateExtractor mediaDateExtractor;
-    private final PhotoService photoService;
+    /** Named after the app, as the default parent is the shared system temp directory. */
+    private static final String SESSIONS_DIRECTORY = "r16a-chunk-sessions";
+    private static final String SESSION_FILE = "session.json";
+    private static final String DATA_DIRECTORY = "data";
 
-    @Value("${app.upload.path}")
-    private String uploadRootPath;
+    private final StorageProperties storageProperties;
+    private final FileLocationPolicy fileLocationPolicy;
+    private final FileCreationService fileCreationService;
+    private final Set<UUID> completingUploads = ConcurrentHashMap.newKeySet();
 
     @Value("${app.upload.chunk-default-part-size-bytes:8388608}")
     private int chunkDefaultPartSizeBytes;
@@ -67,22 +62,22 @@ public class ChunkedUploadService {
         }
 
         if (request.totalSize() < 0) {
-            throw new StorageException("totalSize must be non-negative.");
+            throw new InvalidStorageRequestException("totalSize must be non-negative.");
         }
 
-        String fileName = sanitizeFilenameFromString(request.fileName());
-        File parent = resolveParentForOwner(request.parentId(), request.ownerId());
-        checkDuplicateNameForCreate(fileName, parent, request.ownerId());
+        String fileName = FileLocationPolicy.requireUploadName(request.fileName());
+        File parent = fileLocationPolicy.requireParent(request.parentId(), request.ownerId());
+        fileLocationPolicy.requireNameAvailable(fileName, parent, request.ownerId());
 
         int partSizeBytes = resolvePartSizeBytes(request.partSizeBytes());
         if (request.totalSize() > 0 && partSizeBytes <= 0) {
-            throw new StorageException("partSizeBytes must be positive when totalSize is positive.");
+            throw new InvalidStorageRequestException("partSizeBytes must be positive when totalSize is positive.");
         }
 
         UUID uploadId = UUID.randomUUID();
         Path sessionDir = sessionDir(uploadId);
         try {
-            Files.createDirectories(sessionDir);
+            Files.createDirectories(dataPath(sessionDir, fileName).getParent());
         } catch (IOException ex) {
             throw new StorageException("Failed to create chunk session directory: " + sessionDir, ex);
         }
@@ -110,17 +105,17 @@ public class ChunkedUploadService {
         assertOwner(session, authenticatedUserId);
 
         if (session.totalSize() == 0) {
-            throw new StorageException("Cannot upload parts for a zero-byte file; call complete instead.");
+            throw new InvalidStorageRequestException("Cannot upload parts for a zero-byte file; call complete instead.");
         }
 
         long remaining = session.totalSize() - session.receivedBytes();
         if (remaining <= 0) {
-            throw new StorageException("Upload already complete on disk; call complete to finalize.");
+            throw new InvalidStorageRequestException("All parts were received; call complete to finalize.");
         }
 
         long expectedThisPart = Math.min(session.partSizeBytes(), remaining);
         Path sessionDir = sessionDir(uploadId);
-        Path dataPath = sessionDir.resolve("data.bin");
+        Path dataPath = dataPath(sessionDir, session.fileName());
         long confirmedBefore = session.receivedBytes();
         long copied;
 
@@ -131,13 +126,13 @@ public class ChunkedUploadService {
         )) {
             copied = copyExactStream(body, out, expectedThisPart);
             if (copied != expectedThisPart) {
-                throw new StorageException(
+                throw new InvalidStorageRequestException(
                         "Chunk too short: expected " + expectedThisPart + " bytes, got " + copied
                 );
             }
             int extra = body.read();
             if (extra >= 0) {
-                throw new StorageException("Chunk body is larger than expected for this part.");
+                throw new InvalidStorageRequestException("Chunk body is larger than expected for this part.");
             }
         } catch (IOException ex) {
             rollbackPartialChunk(dataPath, confirmedBefore);
@@ -157,78 +152,71 @@ public class ChunkedUploadService {
         return new ChunkUploadStatusResponse(session.receivedBytes(), session.totalSize(), session.partSizeBytes());
     }
 
-    @Transactional
+    /**
+     * If this fails the session is kept, so the client can try again or cancel.
+     */
     public FileResponse completeChunkedUpload(UUID uploadId, UUID authenticatedUserId) {
-        ChunkUploadPersistedState session = loadSessionOrThrow(uploadId);
-        assertOwner(session, authenticatedUserId);
+        // Storing a large file takes a while, and an impatient client may repeat the request.
+        if (!completingUploads.add(uploadId)) {
+            throw new InvalidStorageRequestException("The upload is already being completed.");
+        }
+        try {
+            ChunkUploadPersistedState session = loadSessionOrThrow(uploadId);
+            assertOwner(session, authenticatedUserId);
+            requireAllReceived(session);
+            FileResponse response = createFile(session);
+            deleteCompletedSession(sessionDir(uploadId));
+            return response;
+        } finally {
+            completingUploads.remove(uploadId);
+        }
+    }
 
+    private static void requireAllReceived(ChunkUploadPersistedState session) {
         if (session.receivedBytes() != session.totalSize()) {
-            throw new StorageException(
+            throw new InvalidStorageRequestException(
                     "Incomplete upload: received " + session.receivedBytes() + " of " + session.totalSize() + " bytes."
             );
         }
+    }
 
-        User owner = userRepository.findById(session.ownerId())
-                .orElseThrow(() -> new ResourceNotFoundException("User", "id", session.ownerId()));
-
-        File parent = resolveParentForOwner(session.parentId(), session.ownerId());
-        checkDuplicateNameForCreate(session.fileName(), parent, session.ownerId());
-
-        Path sessionDir = sessionDir(uploadId);
-        Path dataPath = sessionDir.resolve("data.bin");
-        Path targetPath = resolveTargetPath(session.ownerId(), parent, session.fileName());
-
-        try {
-            Files.createDirectories(targetPath.getParent());
-            if (session.totalSize() == 0) {
-                createFsEntry(targetPath, false);
-            } else {
-                if (!Files.isRegularFile(dataPath)) {
-                    throw new StorageException("Missing chunk data file for completed upload.");
-                }
-                if (Files.size(dataPath) != session.totalSize()) {
-                    throw new StorageException("Chunk data size mismatch.");
-                }
-                Files.move(dataPath, targetPath, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } catch (IOException ex) {
-            throw new StorageException("Failed to finalize chunked upload: " + ex.getMessage(), ex);
+    private FileResponse createFile(ChunkUploadPersistedState session) {
+        NewFile newFile = new NewFile(session.ownerId(), session.parentId(), session.fileName(),
+                session.description(), session.visibility(), session.sharedWithIds());
+        if (session.totalSize() == 0) {
+            return fileCreationService.createEmptyFile(newFile);
         }
 
-        String blurHash = thumbnailService.computeBlurHash(targetPath);
-        Instant takenAt = mediaDateExtractor.extractOldestDate(targetPath);
+        Path dataPath = dataPath(sessionDir(session.uploadId()), session.fileName());
+        requireAllData(dataPath, session.totalSize());
+        return fileCreationService.createFile(newFile, dataPath);
+    }
 
-        Set<UUID> sharedWithIds = session.sharedWithIds() != null ? session.sharedWithIds() : Set.of();
-        File file = File.builder()
-                .name(session.fileName())
-                .description(session.description())
-                .fsPath(targetPath.toString())
-                .isDirectory(false)
-                .sizeBytes(session.totalSize())
-                .visibility(session.visibility() != null ? session.visibility() : Visibility.PRIVATE)
-                .parent(parent)
-                .owner(owner)
-                .sharedWith(resolveUsers(sharedWithIds))
-                .blurHash(blurHash)
-                .takenAt(takenAt)
-                .build();
-
+    private static void requireAllData(Path dataPath, long expectedSize) {
         try {
-            FileResponse response = FileResponse.from(fileRepository.save(file));
-            recordEvent(file, FileEventType.CREATED);
-            photoService.evictYearsCache(owner.getId());
-            deleteFsEntry(sessionDir);
-            return response;
-        } catch (RuntimeException ex) {
-            rollbackFsEntry(targetPath);
-            throw ex;
+            if (!Files.isRegularFile(dataPath) || Files.size(dataPath) != expectedSize) {
+                throw new InvalidStorageRequestException("The uploaded data was lost. Start the upload again.");
+            }
+        } catch (IOException ex) {
+            throw new StorageException("Failed to read chunk data: " + dataPath, ex);
+        }
+    }
+
+    /**
+     * The file is already saved, so a leftover session must not fail the request. The expiry cleanup removes it.
+     */
+    private void deleteCompletedSession(Path sessionDir) {
+        try {
+            deleteDirectory(sessionDir);
+        } catch (StorageException ex) {
+            log.warn("Failed to delete completed chunk session {}", sessionDir, ex);
         }
     }
 
     public void cancelChunkedUpload(UUID uploadId, UUID authenticatedUserId) {
         ChunkUploadPersistedState session = loadSessionOrThrow(uploadId);
         assertOwner(session, authenticatedUserId);
-        deleteFsEntry(sessionDir(uploadId));
+        deleteDirectory(sessionDir(uploadId));
     }
 
     public void deleteExpiredChunkUploadSessions() {
@@ -240,14 +228,14 @@ public class ChunkedUploadService {
         try (Stream<Path> stream = Files.list(root)) {
             stream.filter(Files::isDirectory).forEach(dir -> {
                 try {
-                    Path sessionFile = dir.resolve("session.json");
+                    Path sessionFile = dir.resolve(SESSION_FILE);
                     if (!Files.isRegularFile(sessionFile)) {
-                        deleteFsEntry(dir);
+                        deleteDirectory(dir);
                         return;
                     }
                     ChunkUploadPersistedState s = readSessionState(dir);
                     if (s.createdAtEpochMs() < cutoffMs) {
-                        deleteFsEntry(dir);
+                        deleteDirectory(dir);
                     }
                 } catch (Exception ex) {
                     log.warn("Failed to clean chunk session dir {}: {}", dir, ex.getMessage());
@@ -264,9 +252,9 @@ public class ChunkedUploadService {
         try (Stream<Path> stream = Files.list(root)) {
             stream.filter(Files::isDirectory).forEach(dir -> {
                 try {
-                    if (!Files.isRegularFile(dir.resolve("session.json"))) return;
+                    if (!Files.isRegularFile(dir.resolve(SESSION_FILE))) return;
                     if (ownerId.equals(readSessionState(dir).ownerId())) {
-                        deleteFsEntry(dir);
+                        deleteDirectory(dir);
                     }
                 } catch (Exception ex) {
                     log.warn("Failed to erase chunk session dir {}: {}", dir, ex.getMessage());
@@ -279,7 +267,7 @@ public class ChunkedUploadService {
 
     private ChunkUploadPersistedState loadSessionOrThrow(UUID uploadId) {
         Path dir = sessionDir(uploadId);
-        if (!Files.isDirectory(dir)) {
+        if (!Files.isRegularFile(dir.resolve(SESSION_FILE))) {
             throw new ResourceNotFoundException("Chunk upload", "id", uploadId);
         }
         return readSessionState(dir);
@@ -292,9 +280,9 @@ public class ChunkedUploadService {
     }
 
     private Path sessionsRoot() {
-        Path root = Path.of(uploadRootPath).resolve("chunk_sessions").normalize();
+        Path root = storageProperties.tempDir().toAbsolutePath().resolve(SESSIONS_DIRECTORY);
         try {
-            Files.createDirectories(root);
+            PrivateDirectory.ensure(root);
         } catch (IOException ex) {
             throw new StorageException("Failed to create chunk sessions root: " + root, ex);
         }
@@ -305,14 +293,22 @@ public class ChunkedUploadService {
         return sessionsRoot().resolve(uploadId.toString());
     }
 
+    /**
+     * The data keeps the original file name, because the media type is detected by extension. It has its own
+     * directory so that no name can clash with the session file.
+     */
+    private static Path dataPath(Path sessionDir, String fileName) {
+        return sessionDir.resolve(DATA_DIRECTORY).resolve(fileName);
+    }
+
     private int resolvePartSizeBytes(Integer requested) {
         int base = requested != null ? requested : chunkDefaultPartSizeBytes;
         return Math.max(chunkMinPartSizeBytes, Math.min(chunkMaxPartSizeBytes, base));
     }
 
     private void writeSessionState(Path sessionDir, ChunkUploadPersistedState state) {
-        Path tmp = sessionDir.resolve("session.json.tmp");
-        Path path = sessionDir.resolve("session.json");
+        Path tmp = sessionDir.resolve(SESSION_FILE + ".tmp");
+        Path path = sessionDir.resolve(SESSION_FILE);
         try {
             SESSION_JSON.writeValue(tmp.toFile(), state);
             try {
@@ -326,7 +322,7 @@ public class ChunkedUploadService {
     }
 
     private ChunkUploadPersistedState readSessionState(Path sessionDir) {
-        Path path = sessionDir.resolve("session.json");
+        Path path = sessionDir.resolve(SESSION_FILE);
         return SESSION_JSON.readValue(path.toFile(), ChunkUploadPersistedState.class);
     }
 
@@ -358,146 +354,11 @@ public class ChunkedUploadService {
         return total;
     }
 
-    private File resolveParentForOwner(UUID parentId, UUID ownerId) {
-        if (parentId == null) {
-            return null;
-        }
-
-        File parent = fileRepository.findById(parentId)
-                .orElseThrow(() -> new ResourceNotFoundException("File", "id", parentId));
-
-        if (!ownerId.equals(parent.getOwner().getId())) {
-            throw new ResourceNotFoundException("File", "id", parentId);
-        }
-
-        if (!parent.isDirectory()) {
-            throw new StorageException("Parent must be a directory.");
-        }
-
-        return parent;
-    }
-
-    private void checkDuplicateNameForCreate(String name, File parent, UUID ownerId) {
-        boolean exists = parent != null
-                ? fileRepository.existsByNameAndParentIdAndOwnerId(name, parent.getId(), ownerId)
-                : fileRepository.existsByNameAndParentIsNullAndOwnerId(name, ownerId);
-
-        if (exists) {
-            throw new ResourceAlreadyExistsException("File", "name", name);
-        }
-    }
-
-    private Set<User> resolveUsers(Set<UUID> userIds) {
-        if (userIds == null || userIds.isEmpty()) {
-            return new HashSet<>();
-        }
-
-        Set<User> users = new HashSet<>(userRepository.findAllById(userIds));
-        if (users.size() != userIds.size()) {
-            throw new ResourceNotFoundException("User", "ids", userIds);
-        }
-
-        return users;
-    }
-
-    private Path resolveTargetPath(UUID ownerId, File parent, String name) {
-        Path ownerRoot = resolveOwnerRoot(ownerId);
-        Path target = parent != null
-                ? Path.of(parent.getFsPath()).resolve(name).normalize()
-                : ownerRoot.resolve(name).normalize();
-
-        if (!target.startsWith(ownerRoot)) {
-            throw new StorageException("Resolved path escapes user root: " + target);
-        }
-
-        return target;
-    }
-
-    private Path resolveOwnerRoot(UUID ownerId) {
-        Path ownerRoot = Path.of(uploadRootPath).resolve("user_" + ownerId).normalize();
-
+    private static void deleteDirectory(Path directory) {
         try {
-            Files.createDirectories(ownerRoot);
+            FileSystemUtils.deleteRecursively(directory);
         } catch (IOException ex) {
-            throw new StorageException(
-                    "Failed to create owner root '" + ownerRoot + "': " + ex.getMessage(), ex
-            );
-        }
-
-        return ownerRoot;
-    }
-
-    private void createFsEntry(Path targetPath, boolean isDirectory) {
-        try {
-            Files.createDirectories(targetPath.getParent());
-            if (isDirectory) {
-                Files.createDirectories(targetPath);
-            } else {
-                Files.createFile(targetPath);
-            }
-        } catch (IOException ex) {
-            throw new StorageException(
-                    "Failed to create filesystem entry: " + targetPath + " (" + ex.getMessage() + ")", ex
-            );
-        }
-    }
-
-    private void deleteFsEntry(Path targetPath) {
-        if (!Files.exists(targetPath)) {
-            return;
-        }
-
-        try (Stream<Path> stream = Files.walk(targetPath)) {
-            stream.sorted(Comparator.reverseOrder()).forEach(path -> {
-                try {
-                    Files.deleteIfExists(path);
-                } catch (IOException ex) {
-                    throw new StorageException("Failed to delete path: " + path, ex);
-                }
-            });
-        } catch (IOException ex) {
-            throw new StorageException("Failed to traverse path for deletion: " + targetPath, ex);
-        }
-    }
-
-    private void rollbackFsEntry(Path targetPath) {
-        try {
-            if (Files.isDirectory(targetPath)) {
-                deleteFsEntry(targetPath);
-            } else {
-                Files.deleteIfExists(targetPath);
-            }
-        } catch (RuntimeException | IOException ex) {
-            log.warn("Failed to rollback filesystem entry {}", targetPath, ex);
-        }
-    }
-
-    private String sanitizeFilenameFromString(String originalName) {
-        if (originalName == null || originalName.isBlank()) {
-            throw new StorageException("Uploaded file name is invalid.");
-        }
-
-        String fileName = Path.of(originalName).getFileName().toString().trim();
-        if (fileName.isBlank()) {
-            throw new StorageException("Uploaded file name is invalid.");
-        }
-
-        return fileName;
-    }
-
-    private void recordEvent(File file, FileEventType type) {
-        try {
-            FileEvent event = FileEvent.builder()
-                    .ownerId(file.getOwner().getId())
-                    .parentId(file.getParent() != null ? file.getParent().getId() : null)
-                    .fileId(file.getId())
-                    .fileName(file.getName())
-                    .eventType(type)
-                    .occurredAt(Instant.now())
-                    .build();
-            fileEventRepository.save(event);
-        } catch (Exception ex) {
-            log.warn("Failed to record file event for {} ({}): {}", file.getId(), type, ex.getMessage());
+            throw new StorageException("Failed to delete directory: " + directory, ex);
         }
     }
 }
