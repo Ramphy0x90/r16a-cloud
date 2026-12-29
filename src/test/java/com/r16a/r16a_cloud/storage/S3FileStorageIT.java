@@ -58,7 +58,7 @@ class S3FileStorageIT {
                 System.getenv().getOrDefault(REGION, DEFAULT_REGION),
                 bucket,
                 System.getenv(ACCESS_KEY),
-                System.getenv(SECRET_KEY)));
+                System.getenv(SECRET_KEY), false));
         storage = new S3FileStorage(client, bucket);
     }
 

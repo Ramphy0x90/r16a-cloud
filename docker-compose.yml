@@ -9,8 +9,10 @@ services:
       DB_PASSWORD: r16a_password
       REDIS_HOST: redis
       DOWNLOAD_TOKEN_SECRET: local-dev-only-download-token-secret
+      STORAGE_TYPE: local
+      STORAGE_LOCAL_ROOT: /app/storage
     volumes:
-      - uploads:/app/uploads
+      - storage:/app/storage
     depends_on:
       postgres:
         condition: service_healthy
@@ -40,4 +42,4 @@ services:
 
 volumes:
   postgres_data:
-  uploads:
+  storage:

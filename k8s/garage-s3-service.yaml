@@ -1,0 +1,39 @@
+# Gives the Garage nodes, which run outside the cluster, a name inside it. Without a selector Kubernetes does not
+# manage or health-check the addresses: a node that is down stays in use until it is removed here.
+apiVersion: v1
+kind: Service
+metadata:
+  name: garage-s3
+  namespace: r16a-cloud
+spec:
+  type: ClusterIP
+  ports:
+    - name: s3
+      port: 3900
+      targetPort: 3900
+      protocol: TCP
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: garage-s3-1
+  namespace: r16a-cloud
+  labels:
+    # Attaches the slice to the Service.
+    kubernetes.io/service-name: garage-s3
+    endpointslice.kubernetes.io/managed-by: r16a-cloud-manifests
+addressType: IPv4
+ports:
+  # Must have the same name as the Service port.
+  - name: s3
+    port: 3900
+    protocol: TCP
+endpoints:
+  - addresses:
+      - 192.168.1.111
+    conditions:
+      ready: true
+  - addresses:
+      - 192.168.1.112
+    conditions:
+      ready: true

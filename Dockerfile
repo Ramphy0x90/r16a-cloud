@@ -14,8 +14,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg heif-thu
 RUN groupadd -r appuser && useradd -r -g appuser -d /app appuser
 WORKDIR /app
 COPY --from=build /app/build/libs/*.jar app.jar
-RUN mkdir -p /app/uploads && chown -R appuser:appuser /app
+# A volume mounted at /app/storage (local storage only) takes over this owner.
+RUN mkdir -p /app/storage && chown -R appuser:appuser /app
 USER appuser
-VOLUME /app/uploads
 EXPOSE 8080
 ENTRYPOINT ["java", "-Xmx1500m", "-jar", "app.jar"]

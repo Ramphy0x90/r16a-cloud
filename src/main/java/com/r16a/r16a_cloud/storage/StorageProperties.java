@@ -18,6 +18,7 @@ public record StorageProperties(
 
     static final String PREFIX = "app.storage";
     static final String TYPE = PREFIX + ".type";
+    static final String S3_VERIFY_ON_STARTUP = PREFIX + ".s3.verify-on-startup";
 
     public StorageProperties {
         if (type == StorageType.S3) {

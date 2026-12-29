@@ -1,12 +1,23 @@
 package com.r16a.r16a_cloud.storage;
 
+import org.springframework.boot.context.properties.bind.DefaultValue;
 import org.springframework.util.StringUtils;
 
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 
-public record S3StorageProperties(String endpoint, String region, String bucket, String accessKey, String secretKey) {
+/**
+ * @param verifyOnStartup whether to check at startup that the bucket can be used
+ */
+public record S3StorageProperties(
+        String endpoint,
+        String region,
+        String bucket,
+        String accessKey,
+        String secretKey,
+        @DefaultValue("true") boolean verifyOnStartup
+) {
 
     private static final List<String> SUPPORTED_SCHEMES = List.of("http", "https");
 

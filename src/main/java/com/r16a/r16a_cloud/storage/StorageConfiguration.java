@@ -1,5 +1,6 @@
 package com.r16a.r16a_cloud.storage;
 
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBooleanProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -26,5 +27,15 @@ public class StorageConfiguration {
     @ConditionalOnProperty(name = StorageProperties.TYPE, havingValue = StorageType.S3_VALUE)
     public FileStorage s3FileStorage(S3Client s3Client, StorageProperties properties) {
         return new S3FileStorage(s3Client, properties.s3().bucket());
+    }
+
+    /**
+     * Runs before the web server starts, so a pod with broken storage never becomes ready.
+     */
+    @Bean(initMethod = "verify")
+    @ConditionalOnProperty(name = StorageProperties.TYPE, havingValue = StorageType.S3_VALUE)
+    @ConditionalOnBooleanProperty(name = StorageProperties.S3_VERIFY_ON_STARTUP, matchIfMissing = true)
+    public S3BucketVerifier s3BucketVerifier(S3Client s3Client, StorageProperties properties) {
+        return new S3BucketVerifier(s3Client, properties.s3());
     }
 }

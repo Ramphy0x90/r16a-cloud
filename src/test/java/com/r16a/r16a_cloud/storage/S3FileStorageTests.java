@@ -51,7 +51,7 @@ class S3FileStorageTests {
         server.createContext("/", this::handle);
         server.start();
         client = S3ClientFactory.create(new S3StorageProperties(
-                "http://127.0.0.1:" + server.getAddress().getPort(), "garage", "bucket", "access", "secret"));
+                "http://127.0.0.1:" + server.getAddress().getPort(), "garage", "bucket", "access", "secret", false));
         storage = new S3FileStorage(client, "bucket");
     }
 
