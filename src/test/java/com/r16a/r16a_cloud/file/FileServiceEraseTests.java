@@ -2,7 +2,11 @@ package com.r16a.r16a_cloud.file;
 
 import com.r16a.r16a_cloud.file.support.ThumbnailService;
 import com.r16a.r16a_cloud.photo.PhotoService;
+import com.r16a.r16a_cloud.storage.FileStorage;
+import com.r16a.r16a_cloud.storage.LocalFileStorage;
+import com.r16a.r16a_cloud.storage.StorageKeys;
 import com.r16a.r16a_cloud.user.User;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
@@ -11,6 +15,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
@@ -43,12 +48,22 @@ class FileServiceEraseTests {
     @TempDir
     Path uploadRoot;
 
+    @TempDir
+    Path storageRoot;
+
+    private FileStorage storage;
+
     private final User leaving = User.builder().id(UUID.randomUUID()).build();
     private final User friend = User.builder().id(UUID.randomUUID()).build();
 
+    @BeforeEach
+    void setUp() {
+        storage = new LocalFileStorage(storageRoot);
+    }
+
     private FileService service() {
         FileService service = new FileService(
-                fileRepository, null, fileEventRepository, null, thumbnailService, null, null, photoService, null);
+                fileRepository, null, fileEventRepository, null, thumbnailService, null, null, photoService, null, storage);
         ReflectionTestUtils.setField(service, "uploadRootPath", uploadRoot.toString());
         return service;
     }
@@ -72,8 +87,14 @@ class FileServiceEraseTests {
         File friendsFile = file(friend, "user_" + friend.getId() + "/x.jpg", Set.of(leaving), Visibility.SHARED);
         when(fileRepository.findAllSharedWithUser(leaving.getId())).thenReturn(List.of(friendsFile));
         when(fileRepository.findByOwnerId(leaving.getId())).thenReturn(List.of(folder, child));
+        folder.setDirectory(true);
+        String childKey = StorageKeys.file(leaving.getId(), child.getId());
+        String friendsKey = StorageKeys.file(friend.getId(), friendsFile.getId());
+        storage.put(childKey, new ByteArrayInputStream(new byte[1]), 1, "text/plain");
+        storage.put(friendsKey, new ByteArrayInputStream(new byte[1]), 1, "image/jpeg");
+        // Chunked uploads still write to the old folder tree.
         Files.createDirectories(uploadRoot.resolve(root).resolve("docs"));
-        Files.writeString(uploadRoot.resolve(root).resolve("docs/a.txt"), "secret");
+        Files.writeString(uploadRoot.resolve(root).resolve("docs/b.txt"), "secret");
 
         List<UUID> erased = service().eraseAllOwnedBy(leaving.getId());
 
@@ -92,6 +113,8 @@ class FileServiceEraseTests {
         verify(thumbnailService).deleteThumbnailCache(folder.getId());
         verify(thumbnailService).deleteThumbnailCache(child.getId());
         // No transaction in this test, so storage is removed right away.
+        assertTrue(storage.stat(childKey).isEmpty());
+        assertTrue(storage.stat(friendsKey).isPresent());
         assertFalse(Files.exists(uploadRoot.resolve(root)));
     }
 }

@@ -1,6 +1,7 @@
 package com.r16a.r16a_cloud.file.support;
 
 import com.r16a.r16a_cloud.exception.ResourceNotFoundException;
+import com.r16a.r16a_cloud.exception.InvalidStorageRequestException;
 import com.r16a.r16a_cloud.exception.StorageException;
 import com.r16a.r16a_cloud.file.File;
 import com.r16a.r16a_cloud.file.FileRepository;
@@ -94,7 +95,7 @@ public class FileCursorService {
                         : fileRepository.findCursorUpdatedAtDescRoot(ownerId, isDir, t, lastId, p);
             }
             default ->
-                    throw new StorageException("Unsupported sort combination: " + fc.sortField() + " " + fc.sortDir());
+                    throw new InvalidStorageRequestException("Unsupported sort combination: " + fc.sortField() + " " + fc.sortDir());
         };
     }
 
@@ -112,7 +113,7 @@ public class FileCursorService {
             byte[] json = Base64.getUrlDecoder().decode(encoded);
             return CURSOR_JSON.readValue(json, FileCursor.class);
         } catch (Exception ex) {
-            throw new StorageException("Invalid pagination cursor");
+            throw new InvalidStorageRequestException("Invalid pagination cursor");
         }
     }
 

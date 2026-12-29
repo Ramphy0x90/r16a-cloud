@@ -99,7 +99,7 @@ public class S3FileStorage implements FileStorage {
         try {
             return new S3ObjectInputStream(client.getObject(request.bucket(bucket).key(key).build()));
         } catch (NoSuchKeyException ex) {
-            throw StorageErrors.objectNotFound(key);
+            throw new StoredObjectNotFoundException(key);
         } catch (SdkException ex) {
             throw new StorageException("Failed to read object: " + key, ex);
         }

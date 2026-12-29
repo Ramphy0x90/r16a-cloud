@@ -18,13 +18,8 @@ import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
-import java.io.IOException;
 import java.io.InputStream;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Set;
@@ -189,12 +184,7 @@ public class FileController {
             @RequestHeader(value = HttpHeaders.RANGE, required = false) String rangeHeader,
             @AuthenticationPrincipal User user
     ) {
-        FileService.DownloadPayload payload = fileService.downloadSingle(id, user.getId());
-        if (rangeHeader != null && payload.sourcePath() != null) {
-            return buildRangeResponse(payload, rangeHeader);
-        }
-
-        return buildDownloadResponse(payload);
+        return buildResponse(fileService.downloadSingle(id, user.getId()), rangeHeader);
     }
 
     @GetMapping("/{id}/thumbnail")
@@ -226,7 +216,7 @@ public class FileController {
             @Valid @RequestBody DownloadFilesRequest request,
             @AuthenticationPrincipal User user
     ) {
-        FileService.DownloadPayload payload = fileService.downloadMultiple(request.ids(), user.getId());
+        DownloadPayload payload = fileService.downloadMultiple(request.ids(), user.getId());
         return buildDownloadResponse(payload);
     }
 
@@ -250,11 +240,7 @@ public class FileController {
             @RequestParam String token,
             @RequestHeader(value = HttpHeaders.RANGE, required = false) String rangeHeader
     ) {
-        FileService.DownloadPayload payload = fileService.downloadByToken(token);
-        if (rangeHeader != null && payload.sourcePath() != null) {
-            return buildRangeResponse(payload, rangeHeader);
-        }
-        return buildDownloadResponse(payload);
+        return buildResponse(fileService.downloadByToken(token), rangeHeader);
     }
 
     /**
@@ -270,17 +256,24 @@ public class FileController {
         return ResponseEntity.ok(fileService.getEventsSince(ownerId, since, limit, user.getId()));
     }
 
-    private ResponseEntity<StreamingResponseBody> buildDownloadResponse(FileService.DownloadPayload payload) {
-        String contentDisposition = org.springframework.http.ContentDisposition
-                .attachment()
+    private ResponseEntity<StreamingResponseBody> buildResponse(DownloadPayload payload, String rangeHeader) {
+        return rangeHeader != null && payload.supportsRanges()
+                ? buildRangeResponse(payload, rangeHeader)
+                : buildDownloadResponse(payload);
+    }
+
+    private static String contentDisposition(DownloadPayload payload) {
+        return ContentDisposition.attachment()
                 .filename(payload.fileName(), StandardCharsets.UTF_8)
                 .build()
                 .toString();
+    }
 
+    private ResponseEntity<StreamingResponseBody> buildDownloadResponse(DownloadPayload payload) {
         ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
                 .contentType(MediaType.parseMediaType(payload.contentType()))
-                .header(HttpHeaders.CONTENT_DISPOSITION, contentDisposition)
-                .header(HttpHeaders.ACCEPT_RANGES, payload.sourcePath() != null ? "bytes" : "none");
+                .header(HttpHeaders.CONTENT_DISPOSITION, contentDisposition(payload))
+                .header(HttpHeaders.ACCEPT_RANGES, payload.supportsRanges() ? "bytes" : "none");
 
         if (payload.contentLength() >= 0) {
             builder = builder.contentLength(payload.contentLength());
@@ -289,7 +282,7 @@ public class FileController {
         return builder.body(payload.body());
     }
 
-    private ResponseEntity<StreamingResponseBody> buildRangeResponse(FileService.DownloadPayload payload, String rangeHeader) {
+    private ResponseEntity<StreamingResponseBody> buildRangeResponse(DownloadPayload payload, String rangeHeader) {
         long total = payload.contentLength();
 
         if (!rangeHeader.startsWith("bytes=")) {
@@ -322,44 +315,12 @@ public class FileController {
                     .build();
         }
 
-        long rangeLength = end - start + 1;
-        Path sourcePath = payload.sourcePath();
-        final long finalStart = start;
-        final long finalLength = rangeLength;
-
-        StreamingResponseBody body = outputStream -> {
-            try (FileChannel channel = FileChannel.open(sourcePath, StandardOpenOption.READ)) {
-                channel.position(finalStart);
-                long remaining = finalLength;
-                ByteBuffer buffer = ByteBuffer.allocate(65536);
-                while (remaining > 0) {
-                    buffer.clear();
-                    if (remaining < buffer.capacity()) buffer.limit((int) remaining);
-                    int read = channel.read(buffer);
-                    if (read <= 0) break;
-                    buffer.flip();
-                    byte[] bytes = new byte[buffer.remaining()];
-                    buffer.get(bytes);
-                    outputStream.write(bytes);
-                    remaining -= read;
-                }
-            } catch (IOException ex) {
-                throw new RuntimeException("Failed to stream file range", ex);
-            }
-        };
-
-        String contentDisposition = org.springframework.http.ContentDisposition
-                .attachment()
-                .filename(payload.fileName(), StandardCharsets.UTF_8)
-                .build()
-                .toString();
-
         return ResponseEntity.status(HttpStatus.PARTIAL_CONTENT)
                 .contentType(MediaType.parseMediaType(payload.contentType()))
                 .header(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + end + "/" + total)
                 .header(HttpHeaders.ACCEPT_RANGES, "bytes")
-                .header(HttpHeaders.CONTENT_DISPOSITION, contentDisposition)
-                .contentLength(rangeLength)
-                .body(body);
+                .header(HttpHeaders.CONTENT_DISPOSITION, contentDisposition(payload))
+                .contentLength(end - start + 1)
+                .body(payload.rangeBody().create(start, end));
     }
 }

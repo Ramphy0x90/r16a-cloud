@@ -1,5 +1,6 @@
 package com.r16a.r16a_cloud.exception;
 
+import com.r16a.r16a_cloud.storage.StoredObjectNotFoundException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -14,6 +15,9 @@ import java.util.stream.Collectors;
 @Slf4j
 @RestControllerAdvice
 public class GlobalExceptionHandler {
+
+    private static final String STORAGE_FAILURE_MESSAGE = "The file operation failed.";
+    private static final String CONTENT_NOT_FOUND_MESSAGE = "File content not found.";
 
     @ExceptionHandler(ResourceNotFoundException.class)
     public ResponseEntity<ErrorResponse> handleNotFound(ResourceNotFoundException ex) {
@@ -37,10 +41,28 @@ public class GlobalExceptionHandler {
                 .body(ErrorResponse.of(409, "Conflict", ex.getMessage()));
     }
 
+    /**
+     * The message contains a storage key, so it is only logged.
+     */
+    @ExceptionHandler(StoredObjectNotFoundException.class)
+    public ResponseEntity<ErrorResponse> handleStoredObjectNotFound(StoredObjectNotFoundException ex) {
+        log.error("Stored object is missing", ex);
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(ErrorResponse.of(404, "Not Found", CONTENT_NOT_FOUND_MESSAGE));
+    }
+
+    /**
+     * The message may contain storage keys, paths or ids, so it is only logged.
+     */
     @ExceptionHandler(StorageException.class)
     public ResponseEntity<ErrorResponse> handleStorage(StorageException ex) {
-        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(ErrorResponse.of(500, "Internal Server Error", ex.getMessage()));
+        log.error("Storage failure", ex);
+        return storageError(STORAGE_FAILURE_MESSAGE);
+    }
+
+    @ExceptionHandler(InvalidStorageRequestException.class)
+    public ResponseEntity<ErrorResponse> handleInvalidStorageRequest(InvalidStorageRequestException ex) {
+        return storageError(ex.getMessage());
     }
 
     @ExceptionHandler(ResponseStatusException.class)
@@ -70,6 +92,11 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ErrorResponse> handleUnexpected(Exception ex) {
         log.error("Unhandled exception", ex);
         String message = ex.getMessage() != null ? ex.getMessage() : "Unexpected internal server error.";
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .body(ErrorResponse.of(500, "Internal Server Error", message));
+    }
+
+    private static ResponseEntity<ErrorResponse> storageError(String message) {
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .body(ErrorResponse.of(500, "Internal Server Error", message));
     }

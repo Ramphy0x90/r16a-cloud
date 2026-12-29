@@ -1,5 +1,6 @@
 package com.r16a.r16a_cloud.file.support;
 
+import com.r16a.r16a_cloud.exception.InvalidStorageRequestException;
 import com.r16a.r16a_cloud.exception.StorageException;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -48,12 +49,12 @@ public class DownloadTokenService {
         try {
             decoded = new String(Base64.getUrlDecoder().decode(token), StandardCharsets.UTF_8);
         } catch (IllegalArgumentException ex) {
-            throw new StorageException("Malformed download token");
+            throw new InvalidStorageRequestException("Malformed download token");
         }
 
         // payload = fileId:requesterId:expiresAt   sig = last segment
         int lastColon = decoded.lastIndexOf(':');
-        if (lastColon < 0) throw new StorageException("Malformed download token");
+        if (lastColon < 0) throw new InvalidStorageRequestException("Malformed download token");
 
         String payload = decoded.substring(0, lastColon);
         String providedSig = decoded.substring(lastColon + 1);
@@ -61,14 +62,14 @@ public class DownloadTokenService {
 
         if (!MessageDigest.isEqual(expectedSig.getBytes(StandardCharsets.UTF_8),
                 providedSig.getBytes(StandardCharsets.UTF_8))) {
-            throw new StorageException("Invalid download token");
+            throw new InvalidStorageRequestException("Invalid download token");
         }
 
         String[] parts = payload.split(":", 3);
-        if (parts.length != 3) throw new StorageException("Malformed download token");
+        if (parts.length != 3) throw new InvalidStorageRequestException("Malformed download token");
 
         long expiresAt = Long.parseLong(parts[2]);
-        if (Instant.now().getEpochSecond() > expiresAt) throw new StorageException("Download token expired");
+        if (Instant.now().getEpochSecond() > expiresAt) throw new InvalidStorageRequestException("Download token expired");
 
         return new TokenClaims(UUID.fromString(parts[0]), UUID.fromString(parts[1]));
     }

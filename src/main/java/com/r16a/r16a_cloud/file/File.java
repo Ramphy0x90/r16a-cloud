@@ -6,6 +6,7 @@ import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import org.springframework.data.domain.Persistable;
 
 import java.time.Instant;
 import java.util.HashSet;
@@ -26,10 +27,10 @@ import java.util.UUID;
         @Index(name = "idx_files_listing_modified", columnList = "owner_id, parent_id, isDirectory DESC, updatedAt DESC, id")
     }
 )
-public class File {
+public class File implements Persistable<UUID> {
 
+    /** Assigned by the application, so the storage key is known before the row is saved. */
     @Id
-    @GeneratedValue(strategy = GenerationType.UUID)
     private UUID id;
 
     @Column(nullable = false)
@@ -82,8 +83,17 @@ public class File {
     @Column(nullable = false)
     private Instant updatedAt;
 
+    /** The id says nothing about being saved, as it is assigned up front. */
+    @Override
+    public boolean isNew() {
+        return createdAt == null;
+    }
+
     @PrePersist
     protected void onCreate() {
+        if (id == null) {
+            id = UUID.randomUUID();
+        }
         createdAt = Instant.now();
         updatedAt = Instant.now();
     }

@@ -2,17 +2,20 @@ package com.r16a.r16a_cloud.file;
 
 import com.r16a.r16a_cloud.exception.ResourceAlreadyExistsException;
 import com.r16a.r16a_cloud.exception.ResourceNotFoundException;
+import com.r16a.r16a_cloud.exception.InvalidStorageRequestException;
 import com.r16a.r16a_cloud.exception.StorageException;
 import com.r16a.r16a_cloud.file.dto.*;
 import com.r16a.r16a_cloud.file.support.DownloadTokenService;
 import com.r16a.r16a_cloud.file.support.FileAccessPolicy;
 import com.r16a.r16a_cloud.file.support.FileZipService;
 import com.r16a.r16a_cloud.file.support.MediaDateExtractor;
+import com.r16a.r16a_cloud.file.support.TemporaryUpload;
 import com.r16a.r16a_cloud.file.support.ThumbnailService;
 import com.r16a.r16a_cloud.photo.PhotoService;
+import com.r16a.r16a_cloud.storage.FileStorage;
+import com.r16a.r16a_cloud.storage.StorageKeys;
 import com.r16a.r16a_cloud.user.User;
 import com.r16a.r16a_cloud.user.UserRepository;
-import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -21,8 +24,7 @@ import org.springframework.cache.annotation.Caching;
 import org.springframework.data.domain.*;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.util.FileSystemUtils;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
@@ -30,14 +32,20 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.*;
+import java.util.function.Supplier;
+
+import static com.r16a.r16a_cloud.file.support.TransactionCallbacks.afterCommit;
+import static com.r16a.r16a_cloud.file.support.TransactionCallbacks.afterRollback;
 
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class FileService {
+
+    private static final String DEFAULT_CONTENT_TYPE = "application/octet-stream";
+    private static final String OWNER_FOLDER_PREFIX = "user_";
 
     private final FileRepository fileRepository;
     private final UserRepository userRepository;
@@ -48,21 +56,10 @@ public class FileService {
     private final MediaDateExtractor mediaDateExtractor;
     private final PhotoService photoService;
     private final FileAccessPolicy fileAccessPolicy;
+    private final FileStorage fileStorage;
 
     @Value("${app.upload.path}")
     private String uploadRootPath;
-
-    @PostConstruct
-    void initUploadRoot() {
-        try {
-            Files.createDirectories(Path.of(uploadRootPath));
-        } catch (IOException ex) {
-            throw new StorageException(
-                    "Failed to initialize upload root '" + uploadRootPath + "': " + ex.getMessage(),
-                    ex
-            );
-        }
-    }
 
     public FileResponse getFileById(UUID id, UUID requesterId) {
         return FileResponse.from(fileAccessPolicy.requireReadable(id, requesterId));
@@ -105,13 +102,11 @@ public class FileService {
         File parent = resolveParentForOwner(request.parentId(), owner.getId());
         checkDuplicateNameForCreate(request.name(), parent, owner.getId());
 
-        Path targetPath = resolveTargetPath(owner.getId(), parent, request.name());
-        createFsEntry(targetPath, request.isDirectory());
-
         File file = File.builder()
+                .id(UUID.randomUUID())
                 .name(request.name())
                 .description(request.description())
-                .fsPath(targetPath.toString())
+                .fsPath(resolveLogicalPath(owner.getId(), parent, request.name()))
                 .isDirectory(request.isDirectory())
                 .sizeBytes(0L)
                 .visibility(request.visibility() != null ? request.visibility() : Visibility.PRIVATE)
@@ -120,14 +115,10 @@ public class FileService {
                 .sharedWith(resolveUsers(request.sharedWithIds()))
                 .build();
 
-        try {
-            FileResponse response = FileResponse.from(fileRepository.save(file));
-            recordEvent(file, FileEventType.CREATED);
-            return response;
-        } catch (RuntimeException ex) {
-            rollbackFsEntry(targetPath);
-            throw ex;
+        if (!file.isDirectory()) {
+            storeContent(file, InputStream.nullInputStream());
         }
+        return saveNew(file);
     }
 
     @Transactional
@@ -148,35 +139,23 @@ public class FileService {
         File parent = resolveParentForOwner(parentId, ownerId);
         checkDuplicateNameForCreate(fileName, parent, ownerId);
 
-        Path targetPath = resolveTargetPath(ownerId, parent, fileName);
-        writeUploadedFile(upload, targetPath);
-
-        String blurHash = thumbnailService.computeBlurHash(targetPath);
-        java.time.Instant takenAt = mediaDateExtractor.extractOldestDate(targetPath);
-
         File file = File.builder()
+                .id(UUID.randomUUID())
                 .name(fileName)
                 .description(description)
-                .fsPath(targetPath.toString())
+                .fsPath(resolveLogicalPath(ownerId, parent, fileName))
                 .isDirectory(false)
                 .sizeBytes(upload.getSize())
                 .visibility(visibility != null ? visibility : Visibility.PRIVATE)
                 .parent(parent)
                 .owner(owner)
                 .sharedWith(resolveUsers(sharedWithIds))
-                .blurHash(blurHash)
-                .takenAt(takenAt)
                 .build();
 
-        try {
-            FileResponse response = FileResponse.from(fileRepository.save(file));
-            recordEvent(file, FileEventType.CREATED);
-            photoService.evictYearsCache(ownerId);
-            return response;
-        } catch (RuntimeException ex) {
-            rollbackFsEntry(targetPath);
-            throw ex;
-        }
+        storeUpload(file, upload);
+        FileResponse response = saveNew(file);
+        photoService.evictYearsCache(ownerId);
+        return response;
     }
 
     @Transactional
@@ -196,13 +175,9 @@ public class FileService {
                 file.getParent() != null ? file.getParent().getId() : null
         );
 
-        Path oldPath = Path.of(file.getFsPath());
-        Path newPath = oldPath;
-
         if (locationChanged) {
             checkDuplicateNameForUpdate(targetName, targetParent, file.getOwner().getId(), file.getId());
-            newPath = resolveTargetPath(file.getOwner().getId(), targetParent, targetName);
-            moveFsEntry(oldPath, newPath);
+            changeLogicalPath(file, resolveLogicalPath(file.getOwner().getId(), targetParent, targetName));
         }
 
         if (request.name() != null) {
@@ -215,15 +190,6 @@ public class FileService {
 
         if (request.parentId() != null) {
             file.setParent(targetParent);
-        }
-
-        if (locationChanged) {
-            String oldFsPath = file.getFsPath();
-            file.setFsPath(newPath.toString());
-
-            if (file.isDirectory()) {
-                updateDescendantPaths(file, oldFsPath, newPath.toString());
-            }
         }
 
         if (request.visibility() != null) {
@@ -257,15 +223,20 @@ public class FileService {
         File file = fileAccessPolicy.requireOwned(id, requesterId);
         photoService.evictYearsCache(file.getOwner().getId());
         recordEvent(file, FileEventType.DELETED);
-        deleteFsEntry(Path.of(file.getFsPath()));
-        thumbnailService.deleteThumbnailCache(id);
-        deleteFromDbRecursively(file);
+
+        List<File> subtree = findSubtree(file);
+        // Children go before their parents.
+        subtree.reversed().forEach(fileRepository::delete);
+        afterCommit(() -> {
+            deleteObjects(subtree);
+            thumbnailService.deleteThumbnailCache(id);
+        });
     }
 
     /**
      * Erases every file [ownerId] owns and removes them from other users' share lists — the
-     * file half of account deletion. Database rows go in the caller's transaction; the owner's
-     * storage folder and thumbnail files are deleted only after it commits, so a rollback never
+     * file half of account deletion. Database rows go in the caller's transaction; the stored
+     * objects and thumbnail files are deleted only after it commits, so a rollback never
      * leaves rows pointing at missing content. Returns the erased file ids.
      */
     @Transactional
@@ -285,26 +256,12 @@ public class FileService {
         fileEventRepository.deleteByOwnerId(ownerId);
         photoService.evictYearsCache(ownerId);
 
-        Path ownerRoot = Path.of(uploadRootPath).resolve("user_" + ownerId).normalize();
         afterCommit(() -> {
-            deleteFsEntry(ownerRoot);
+            deleteObjects(owned);
+            deleteLegacyOwnerFolder(ownerId);
             ids.forEach(thumbnailService::deleteThumbnailCache);
         });
         return ids;
-    }
-
-    /** Runs [action] after the current transaction commits, or now when there is none. */
-    private static void afterCommit(Runnable action) {
-        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
-            action.run();
-            return;
-        }
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                action.run();
-            }
-        });
     }
 
     public DownloadPayload downloadSingle(UUID id, UUID requesterId) {
@@ -316,12 +273,12 @@ public class FileService {
             return buildSingleFilePayload(file);
         }
 
-        return new DownloadPayload(file.getName() + ".zip", "application/zip", fileZipService.zipFiles(List.of(file)), -1, null);
+        return DownloadPayload.zip(file.getName() + ".zip", fileZipService.zipFiles(List.of(file)));
     }
 
     public DownloadPayload downloadMultiple(List<UUID> ids, UUID requesterId) {
         if (ids == null || ids.isEmpty()) {
-            throw new StorageException("At least one file id is required for download.");
+            throw new InvalidStorageRequestException("At least one file id is required for download.");
         }
 
         List<File> files = ids.stream()
@@ -332,7 +289,7 @@ public class FileService {
         }
 
         String zipName = "download_" + Instant.now().toEpochMilli() + ".zip";
-        return new DownloadPayload(zipName, "application/zip", fileZipService.zipFiles(files), -1, null);
+        return DownloadPayload.zip(zipName, fileZipService.zipFiles(files));
     }
 
     private File findFileOrThrow(UUID id) {
@@ -351,7 +308,7 @@ public class FileService {
         }
 
         if (!parent.isDirectory()) {
-            throw new StorageException("Parent must be a directory.");
+            throw new InvalidStorageRequestException("Parent must be a directory.");
         }
 
         return parent;
@@ -401,61 +358,95 @@ public class FileService {
         }
     }
 
-    private Path resolveTargetPath(UUID ownerId, File parent, String name) {
-        Path ownerRoot = resolveOwnerRoot(ownerId);
-        Path target = parent != null
-                ? Path.of(parent.getFsPath()).resolve(name).normalize()
-                : ownerRoot.resolve(name).normalize();
+    /**
+     * Builds the path shown to users and kept in the database. Nothing is stored there.
+     */
+    private String resolveLogicalPath(UUID ownerId, File parent, String name) {
+        Path folder = parent != null ? Path.of(parent.getFsPath()) : ownerRoot(ownerId);
+        Path target = folder.resolve(name).normalize();
 
-        if (!target.startsWith(ownerRoot)) {
-            throw new StorageException("Resolved path escapes user root: " + target);
+        if (!target.startsWith(folder) || target.equals(folder)) {
+            throw new InvalidStorageRequestException("The name is not valid.");
         }
 
-        return target;
+        return target.toString();
     }
 
-    private Path resolveOwnerRoot(UUID ownerId) {
-        Path ownerRoot = Path.of(uploadRootPath).resolve("user_" + ownerId).normalize();
-
-        try {
-            Files.createDirectories(ownerRoot);
-        } catch (IOException ex) {
-            throw new StorageException(
-                    "Failed to create owner root '" + ownerRoot + "': " + ex.getMessage(),
-                    ex
-            );
-        }
-
-        return ownerRoot;
+    private Path ownerRoot(UUID ownerId) {
+        return Path.of(uploadRootPath).resolve(OWNER_FOLDER_PREFIX + ownerId).normalize();
     }
 
-    private void createFsEntry(Path targetPath, boolean isDirectory) {
-        try {
-            Files.createDirectories(targetPath.getParent());
-            if (isDirectory) {
-                Files.createDirectories(targetPath);
-            } else {
-                Files.createFile(targetPath);
+    private void storeUpload(File file, MultipartFile upload) {
+        try (TemporaryUpload temporary = new TemporaryUpload(upload, file.getName())) {
+            file.setBlurHash(thumbnailService.computeBlurHash(temporary.path()));
+            file.setTakenAt(mediaDateExtractor.extractOldestDate(temporary.path()));
+            try (InputStream content = Files.newInputStream(temporary.path())) {
+                storeContent(file, content);
             }
         } catch (IOException ex) {
-            throw new StorageException(
-                    "Failed to create filesystem entry: " + targetPath + " (" + ex.getMessage() + ")",
-                    ex
-            );
+            throw new StorageException("Failed to read uploaded file: " + file.getName(), ex);
         }
     }
 
-    private void writeUploadedFile(MultipartFile upload, Path targetPath) {
+    /**
+     * Stores the object before the row exists: an orphan object is harmless, a row without content is not.
+     */
+    private void storeContent(File file, InputStream content) {
+        String key = storageKey(file);
+        afterRollback(() -> deleteOrphan(key));
+        fileStorage.put(key, content, file.getSizeBytes(), contentTypeOf(file));
+    }
+
+    private FileResponse saveNew(File file) {
+        FileResponse response = FileResponse.from(fileRepository.save(file));
+        recordEvent(file, FileEventType.CREATED);
+        return response;
+    }
+
+    private void deleteOrphan(String key) {
         try {
-            Files.createDirectories(targetPath.getParent());
-            try (InputStream in = upload.getInputStream()) {
-                Files.copy(in, targetPath, StandardCopyOption.REPLACE_EXISTING);
-            }
+            fileStorage.delete(key);
+        } catch (RuntimeException ex) {
+            log.warn("Failed to delete object {} after a rollback, it is now an orphan", key, ex);
+        }
+    }
+
+    /**
+     * Runs after the rows are gone, so a failure only leaves orphans and must not fail the request.
+     */
+    private void deleteObjects(List<File> files) {
+        List<String> keys = files.stream().filter(file -> !file.isDirectory()).map(FileService::storageKey).toList();
+        try {
+            fileStorage.deleteAll(keys);
+        } catch (RuntimeException ex) {
+            log.error("Failed to delete the objects of {} deleted files, some are now orphans", keys.size(), ex);
+        }
+    }
+
+    /**
+     * Account erasure must also cover content that chunked uploads still write to the old folder tree.
+     */
+    private void deleteLegacyOwnerFolder(UUID ownerId) {
+        try {
+            FileSystemUtils.deleteRecursively(ownerRoot(ownerId));
         } catch (IOException ex) {
-            throw new StorageException(
-                    "Failed to write uploaded file: " + targetPath + " (" + ex.getMessage() + ")",
-                    ex
-            );
+            log.error("Failed to delete the upload folder of erased user {}", ownerId, ex);
+        }
+    }
+
+    private static String storageKey(File file) {
+        return StorageKeys.file(file.getOwner().getId(), file.getId());
+    }
+
+    /**
+     * Detects the type by file extension only.
+     */
+    private static String contentTypeOf(File file) {
+        try {
+            String contentType = Files.probeContentType(Path.of(file.getName()));
+            return contentType == null || contentType.isBlank() ? DEFAULT_CONTENT_TYPE : contentType;
+        } catch (IOException ex) {
+            throw new StorageException("Failed to detect the content type of: " + file.getName(), ex);
         }
     }
 
@@ -465,71 +456,43 @@ public class FileService {
 
     private String sanitizeFilenameFromString(String originalName) {
         if (originalName == null || originalName.isBlank()) {
-            throw new StorageException("Uploaded file name is invalid.");
+            throw new InvalidStorageRequestException("Uploaded file name is invalid.");
         }
 
         String fileName = Path.of(originalName).getFileName().toString().trim();
         if (fileName.isBlank()) {
-            throw new StorageException("Uploaded file name is invalid.");
+            throw new InvalidStorageRequestException("Uploaded file name is invalid.");
         }
 
         return fileName;
     }
 
-    private void moveFsEntry(Path source, Path target) {
-        try {
-            Files.createDirectories(target.getParent());
-            Files.move(source, target);
-        } catch (IOException ex) {
-            throw new StorageException(
-                    "Failed to move filesystem entry from " + source + " to " + target,
-                    ex
-            );
-        }
-    }
-
-    private void deleteFsEntry(Path targetPath) {
-        if (!Files.exists(targetPath)) {
-            return;
-        }
-
-        try (var stream = Files.walk(targetPath)) {
-            stream.sorted(Comparator.reverseOrder()).forEach(path -> {
-                try {
-                    Files.deleteIfExists(path);
-                } catch (IOException ex) {
-                    throw new StorageException("Failed to delete path: " + path, ex);
-                }
-            });
-        } catch (IOException ex) {
-            throw new StorageException("Failed to traverse path for deletion: " + targetPath, ex);
-        }
-    }
-
-    private void rollbackFsEntry(Path targetPath) {
-        try {
-            if (Files.isDirectory(targetPath)) {
-                deleteFsEntry(targetPath);
-            } else {
-                Files.deleteIfExists(targetPath);
+    /**
+     * Returns the file and everything below it, parents before children.
+     */
+    private List<File> findSubtree(File root) {
+        List<File> subtree = new ArrayList<>(List.of(root));
+        for (int i = 0; i < subtree.size(); i++) {
+            File file = subtree.get(i);
+            if (file.isDirectory()) {
+                subtree.addAll(fileRepository.findByParentId(file.getId()));
             }
-        } catch (RuntimeException | IOException ex) {
-            log.warn("Failed to rollback filesystem entry {}", targetPath, ex);
         }
+        return subtree;
     }
 
-    private void deleteFromDbRecursively(File file) {
-        List<File> children = new ArrayList<>(fileRepository.findByParentId(file.getId()));
-        for (File child : children) {
-            deleteFromDbRecursively(child);
+    private void changeLogicalPath(File file, String newPath) {
+        String oldPath = file.getFsPath();
+        file.setFsPath(newPath);
+        if (file.isDirectory()) {
+            updateDescendantPaths(file, oldPath, newPath);
         }
-        fileRepository.delete(file);
     }
 
     private void updateDescendantPaths(File directory, String oldPrefix, String newPrefix) {
         List<File> children = fileRepository.findByParentId(directory.getId());
         for (File child : children) {
-            child.setFsPath(child.getFsPath().replaceFirst("^" + java.util.regex.Pattern.quote(oldPrefix), newPrefix));
+            child.setFsPath(newPrefix + child.getFsPath().substring(oldPrefix.length()));
             fileRepository.save(child);
             if (child.isDirectory()) {
                 updateDescendantPaths(child, oldPrefix, newPrefix);
@@ -543,7 +506,7 @@ public class FileService {
         }
 
         if (file.getId().equals(targetParent.getId())) {
-            throw new StorageException("Cannot move a directory into itself.");
+            throw new InvalidStorageRequestException("Cannot move a directory into itself.");
         }
 
         if (!file.isDirectory()) {
@@ -553,7 +516,7 @@ public class FileService {
         File cursor = targetParent;
         while (cursor != null) {
             if (cursor.getId().equals(file.getId())) {
-                throw new StorageException("Cannot move a directory into one of its descendants.");
+                throw new InvalidStorageRequestException("Cannot move a directory into one of its descendants.");
             }
 
             cursor = cursor.getParent();
@@ -561,36 +524,29 @@ public class FileService {
     }
 
     private DownloadPayload buildSingleFilePayload(File file) {
-        Path path = Path.of(file.getFsPath());
-
-        if (!Files.exists(path) || Files.isDirectory(path)) {
-            throw new StorageException("File content is unavailable: " + file.getName());
+        String key = storageKey(file);
+        // Checked up front: once streaming starts it is too late for an error response.
+        if (fileStorage.stat(key).isEmpty()) {
+            throw new StorageException("File content is unavailable: " + key);
         }
 
-        String contentType;
-        long contentLength;
-        try {
-            contentType = Files.probeContentType(path);
-            contentLength = Files.size(path);
-        } catch (IOException ex) {
-            throw new StorageException("Failed to read file metadata for download: " + file.getName(), ex);
-        }
-
-        if (contentType == null || contentType.isBlank()) {
-            contentType = "application/octet-stream";
-        }
-
-        StreamingResponseBody body = outputStream -> {
-            try {
-                Files.copy(path, outputStream);
-            } catch (IOException ex) {
-                throw new StorageException("Failed to stream file: " + file.getName(), ex);
-            }
-        };
-
-        return new DownloadPayload(file.getName(), contentType, body, contentLength, path);
+        return new DownloadPayload(
+                file.getName(),
+                contentTypeOf(file),
+                streamContent(() -> fileStorage.open(key), key),
+                file.getSizeBytes(),
+                (start, endInclusive) -> streamContent(() -> fileStorage.openRange(key, start, endInclusive), key));
     }
 
+    private static StreamingResponseBody streamContent(Supplier<InputStream> source, String key) {
+        return outputStream -> {
+            try (InputStream content = source.get()) {
+                content.transferTo(outputStream);
+            } catch (IOException ex) {
+                throw new StorageException("Failed to stream object: " + key, ex);
+            }
+        };
+    }
 
     // ── Download tokens ───────────────────────────────────────────────────────
 
@@ -653,12 +609,5 @@ public class FileService {
         Instant maxUpdatedAt = version.maxUpdatedAt() != null ? version.maxUpdatedAt() : Instant.EPOCH;
         return "\"" + ownerId + ":" + (parentId != null ? parentId : "root") + ":"
                 + version.childCount() + ":" + maxUpdatedAt.toEpochMilli() + "\"";
-    }
-
-    /**
-     * sourcePath is non-null for single files (enables range requests); null for zip archives.
-     */
-    public record DownloadPayload(String fileName, String contentType, StreamingResponseBody body, long contentLength,
-                                  Path sourcePath) {
     }
 }

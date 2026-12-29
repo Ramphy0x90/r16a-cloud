@@ -1,6 +1,7 @@
 package com.r16a.r16a_cloud.photo;
 
 import com.r16a.r16a_cloud.exception.ResourceNotFoundException;
+import com.r16a.r16a_cloud.exception.InvalidStorageRequestException;
 import com.r16a.r16a_cloud.exception.StorageException;
 import com.r16a.r16a_cloud.file.File;
 import com.r16a.r16a_cloud.file.FileRepository;
@@ -100,7 +101,7 @@ public class PhotoService {
         try {
             return CURSOR_JSON.readValue(Base64.getUrlDecoder().decode(encoded), PhotoCursor.class);
         } catch (Exception ex) {
-            throw new StorageException("Invalid photo pagination cursor");
+            throw new InvalidStorageRequestException("Invalid photo pagination cursor");
         }
     }
 }

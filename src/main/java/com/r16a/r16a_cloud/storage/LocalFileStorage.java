@@ -132,12 +132,12 @@ public class LocalFileStorage implements FileStorage {
     private SeekableByteChannel openChannel(String key) {
         Path path = resolve(key);
         if (!Files.isRegularFile(path)) {
-            throw StorageErrors.objectNotFound(key);
+            throw new StoredObjectNotFoundException(key);
         }
         try {
             return Files.newByteChannel(path);
         } catch (NoSuchFileException ex) {
-            throw StorageErrors.objectNotFound(key);
+            throw new StoredObjectNotFoundException(key);
         } catch (IOException ex) {
             throw new StorageException("Failed to read object: " + key, ex);
         }
