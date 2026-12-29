@@ -1,0 +1,21 @@
+package com.r16a.r16a_cloud.storage;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
+
+@ConfigurationProperties(StorageProperties.PREFIX)
+public record StorageProperties(
+        @DefaultValue(StorageType.LOCAL_VALUE) StorageType type,
+        @DefaultValue LocalStorageProperties local,
+        @DefaultValue S3StorageProperties s3
+) {
+
+    static final String PREFIX = "app.storage";
+    static final String TYPE = PREFIX + ".type";
+
+    public StorageProperties {
+        if (type == StorageType.S3) {
+            s3.requireComplete();
+        }
+    }
+}
